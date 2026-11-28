@@ -17,3 +17,7 @@ local.properties
 # Captures / keystores
 *.keystore
 *.jks
+
+# Local agent context (never push to GitHub)
+INIT_AGENTS.md
+.pi/
