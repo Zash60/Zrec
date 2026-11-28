@@ -59,8 +59,9 @@ class MainActivity : ComponentActivity() {
         DebugLog.init(this)
         Settings.init(this)
         // Aplica o idioma salvo antes de compor a UI, para que as strings apareçam
-        // no idioma correto desde o primeiro frame.
-        Settings.applyLanguage(this, Settings.snapshot().language)
+        // no idioma correto desde o primeiro frame. Sem recreate: em onCreate não há
+        // loop (a configuração vale para a primeira composição).
+        Settings.applyLanguage(this, Settings.snapshot().language, recreate = false)
         DebugLog.log(this, "MainActivity.onCreate")
         enableEdgeToEdge()
         setContent {

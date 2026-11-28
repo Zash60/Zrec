@@ -103,10 +103,12 @@ class RecordingService : Service() {
             return
         }
 
-        startedAtMillis = System.currentTimeMillis()
         val settings = Settings.snapshot()
 
         // Android 14+: startForeground com o tipo ANTES de obter o MediaProjection.
+        // O timestamp inicial só posiciona o cronômetro da notificação; o valor
+        // definitivo é regravado abaixo, quando a captura realmente começa.
+        startedAtMillis = System.currentTimeMillis()
         val notification = buildNotification(startedAtMillis, settings)
         try {
             startForeground(
@@ -135,6 +137,13 @@ class RecordingService : Service() {
             stopSelf()
             return
         }
+        // No modo "Um único app" o getMediaProjection acima só retorna depois que o
+        // usuário escolhe o app no seletor do sistema — esse atraso NÃO deve entrar
+        // no cronômetro. Rebaseia o tempo no início real da captura e republica a
+        // notificação para que o cronômetro dela acompanhe.
+        startedAtMillis = System.currentTimeMillis()
+        getSystemService(NotificationManager::class.java)
+            .notify(NOTIFICATION_ID, buildNotification(startedAtMillis, settings))
         DebugLog.log(applicationContext, "projection obtida")
         newProjection.registerCallback(projectionCallback, handler)
         projection = newProjection
@@ -161,6 +170,14 @@ class RecordingService : Service() {
             }
             engine = null
             stopSelf()
+        }
+        newEngine.onFirstFrame = {
+            // Primeiro quadro gravado: a captura começou de verdade. Rebaseia os
+            // cronômetros (no modo "Um único app" eles só passam a contar aqui).
+            startedAtMillis = System.currentTimeMillis()
+            RecordingState.started(startedAtMillis)
+            getSystemService(NotificationManager::class.java)
+                .notify(NOTIFICATION_ID, buildNotification(startedAtMillis, settings))
         }
         engine = newEngine
         // engine.start() trata erros internamente e atualiza o estado via onFinished.

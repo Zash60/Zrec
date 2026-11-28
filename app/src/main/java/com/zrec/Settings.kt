@@ -125,7 +125,6 @@ object Settings {
     private const val KEY_AUDIO_CHANNELS = "audio_channels"
     private const val KEY_AUDIO_SAMPLE_RATE = "audio_sample_rate"
     private const val KEY_LANGUAGE = "language"
-    private const val KEY_LAST_APPLIED_LANGUAGE = "last_applied_language"
     private const val KEY_KEEP_SCREEN_ON = "keep_screen_on"
     private const val KEY_VIBRATE = "vibrate_on_record_actions"
 
@@ -158,15 +157,18 @@ object Settings {
     /** Restaura todos os padrões. */
     fun reset(context: Context) = update(context) { ZrecSettings() }
 
-    /** Aplica o idioma escolhido ao contexto e recria a Activity, se for o caso. */
-    fun applyLanguage(context: Context, language: AppLanguage) {
+    /**
+     * Aplica o idioma aos resources do contexto. Deve ser chamada em TODO onCreate da
+     * Activity: a configuração de recursos NÃO sobrevive à morte do processo, então um
+     * cold start precisa reaplicar o locale (o guard por "último idioma aplicado"
+     * fazia o app abrir no idioma do sistema até o usuário trocar o idioma à força).
+     *
+     * [recreate] = true só quando o idioma mudou em runtime (troca na tela de
+     * Configurações ou reset): a Activity precisa ser recriada para recompor as
+     * strings. Em onCreate, false evita loop de recriação.
+     */
+    fun applyLanguage(context: Context, language: AppLanguage, recreate: Boolean) {
         val locale = language.toLocale()
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val lastApplied = prefs.getString(KEY_LAST_APPLIED_LANGUAGE, null)
-        // Evita recriar a Activity se o idioma já foi aplicado (previne loop infinito).
-        if (lastApplied == language.name) {
-            return
-        }
         val config = Configuration(context.resources.configuration)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             config.setLocale(locale)
@@ -174,11 +176,8 @@ object Settings {
             config.locale = locale
         }
         context.resources.updateConfiguration(config, context.resources.displayMetrics)
-        if (context is android.app.Activity) {
-            prefs.edit().putString(KEY_LAST_APPLIED_LANGUAGE, language.name).apply()
+        if (recreate && context is android.app.Activity) {
             context.recreate()
-        } else {
-            prefs.edit().putString(KEY_LAST_APPLIED_LANGUAGE, language.name).apply()
         }
     }
 

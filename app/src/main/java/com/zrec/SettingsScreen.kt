@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -173,12 +172,17 @@ fun SettingsScreen(onBack: () -> Unit) {
             )
         },
     ) { innerPadding ->
-        LazyColumn(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
                 .consumeWindowInsets(innerPadding),
-            contentPadding = PaddingValues(top = 4.dp, bottom = 32.dp),
+        ) {
+        LazyColumn(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentPadding = PaddingValues(top = 4.dp, bottom = 8.dp),
         ) {
             // ------------------------------------------------------------ VÍDEO
             item { SectionHeader(stringResource(R.string.section_video)) }
@@ -371,7 +375,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                             label = ::languageLabel,
                             onPick = { pick ->
                                 Settings.update(context) { it.copy(language = pick) }
-                                Settings.applyLanguage(context, pick)
+                                Settings.applyLanguage(context, pick, recreate = true)
                                 activeDialog = null
                             },
                         )
@@ -386,17 +390,17 @@ fun SettingsScreen(onBack: () -> Unit) {
                     onClick = { showResetConfirm = true },
                 )
             }
-            item {
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = stringResource(R.string.changes_note),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 8.dp),
-                )
-            }
+        }
+        // Nota fixa no rodapé (fora da lista): garante que fique sempre visível,
+        // mesmo quando os textos localizados alongam o conteúdo além da tela.
+        Text(
+            text = stringResource(R.string.changes_note),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+        )
         }
     }
 
@@ -451,6 +455,9 @@ fun SettingsScreen(onBack: () -> Unit) {
             confirmButton = {
                 TextButton(onClick = {
                     Settings.reset(context)
+                    // O reset pode ter alterado o idioma (volta ao padrão EN): aplica
+                    // na hora para a UI não divergir do valor persistido.
+                    Settings.applyLanguage(context, Settings.snapshot().language, recreate = true)
                     showResetConfirm = false
                 }) {
                     Text(

@@ -47,10 +47,37 @@ class RecordingEngine(
     /** (uri do arquivo salvo, mensagem de erro, nome de exibição) — exatamente um dos dois primeiros não nulos. */
     var onFinished: ((Uri?, String?, String?) -> Unit)? = null
 
+    /**
+     * Chamado uma vez quando a captura de TELA começa de verdade (primeiro quadro de
+     * vídeo gravado). No modo "Um único app" o getMediaProjection e o AudioRecord
+     * voltam antes de o usuário escolher o app; só o primeiro quadro de vídeo marca o
+     * início real — serve para rebasear os cronômetros da UI e da notificação.
+     */
+    var onFirstFrame: (() -> Unit)? = null
+
+    private val firstFrameLock = Any()
+    private var firstFrameSeen = false
+
+    private fun notifyFirstFrame() {
+        synchronized(firstFrameLock) {
+            if (firstFrameSeen) return
+            firstFrameSeen = true
+        }
+        try {
+            onFirstFrame?.invoke()
+        } catch (t: Throwable) {
+            Log.w(TAG, "onFirstFrame lançou exceção", t)
+        }
+    }
+
     private val contentResolver = context.contentResolver
 
     @Volatile
     private var stopRequested = false
+
+    /** Instante (wall clock) em que a parada foi solicitada; 0 = ainda gravando. */
+    @Volatile
+    private var stopRequestedAtMs = 0L
 
     /** Garante que [finishAndNotify] execute exatamente uma vez. */
     private val finishLock = Any()
@@ -197,6 +224,7 @@ class RecordingEngine(
             return
         }
         stopRequested = true
+        stopRequestedAtMs = System.currentTimeMillis()
         if (usingMediaRecorder) {
             try {
                 stopMediaRecorder()
@@ -259,6 +287,7 @@ class RecordingEngine(
         // finishAndNotify garante execução única mesmo se stop() estiver em andamento.
         DebugLog.log(context, "engine.forceFinish enter usingMediaRecorder=$usingMediaRecorder")
         stopRequested = true
+        stopRequestedAtMs = System.currentTimeMillis()
         if (usingMediaRecorder) {
             try {
                 stopMediaRecorder()
@@ -338,6 +367,10 @@ class RecordingEngine(
         rec.setOutputFile(descriptor)
         rec.prepare()
         usingMediaRecorder = true
+        // Mesma semântica do caminho manual: a captura só começa quando o primeiro
+        // quadro chega. Sem callback de sample, detecta pelo crescimento do arquivo
+        // temporário (o MediaRecorder só escreve quando há frames).
+        startCaptureStartWatchdog()
         virtualDisplay = projection.createVirtualDisplay(
             "ZrecCapture",
             encW,
@@ -352,13 +385,30 @@ class RecordingEngine(
         recorder = rec
     }
 
+    /**
+     * Observa o arquivo temporário até o primeiro byte ser gravado (primeiro quadro
+     * do MediaRecorder). Tempo limite de segurança: sem detecção, assume o início.
+     */
+    private fun startCaptureStartWatchdog() {
+        Thread({
+            val deadline = System.currentTimeMillis() + CAPTURE_START_TIMEOUT_MS
+            while (System.currentTimeMillis() < deadline) {
+                val size = runCatching { tempFile?.length() ?: 0L }.getOrDefault(0L)
+                if (size >= CAPTURE_START_MIN_BYTES) break
+                try {
+                    Thread.sleep(CAPTURE_START_POLL_MS)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+            }
+            notifyFirstFrame()
+        }, "zrec-capture-start").start()
+    }
+
     private fun stopMediaRecorder() {
-        try {
-            virtualDisplay?.release()
-        } catch (e: Exception) {
-            Log.w(TAG, "virtualDisplay.release() falhou", e)
-        }
-        virtualDisplay = null
+        // Ordem correta: parar o MediaRecorder ANTES de liberar a VirtualDisplay.
+        // Liberar a superfície primeiro pode invalidar o input surface do recorder
+        // e fazer stop() falhar em algumas ROMs (arquivo descartado sem motivo).
         val rec = recorder
         if (rec != null) {
             try {
@@ -376,6 +426,12 @@ class RecordingEngine(
             rec.release()
             recorder = null
         }
+        try {
+            virtualDisplay?.release()
+        } catch (e: Exception) {
+            Log.w(TAG, "virtualDisplay.release() falhou", e)
+        }
+        virtualDisplay = null
     }
 
     private fun setupVideo() {
@@ -665,28 +721,28 @@ class RecordingEngine(
         }
     }
 
+    /** true quando o prazo graceful de drenagem pós-stop expirou. */
+    private fun drainDeadlineExpired(): Boolean {
+        val started = stopRequestedAtMs
+        return started > 0 && System.currentTimeMillis() - started >= DRAIN_STOP_DEADLINE_MS
+    }
+
     private fun drainVideo() {
         val encoder = videoEncoder ?: return
         val info = MediaCodec.BufferInfo()
-        var emptyPolls = 0
         try {
             outer@
             while (true) {
                 when (val index = encoder.dequeueOutputBuffer(info, DEQUEUE_TIMEOUT_US)) {
                     MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        emptyPolls = 0
                         addTrackLocked { current ->
                             videoTrack = current.addTrack(encoder.outputFormat)
                         }
                     }
                     MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                        if (stopRequested) {
-                            emptyPolls++
-                            if (emptyPolls >= EMPTY_POLLS_TO_EXIT) break@outer
-                        }
+                        if (stopRequested && drainDeadlineExpired()) break@outer
                     }
                     else -> {
-                        emptyPolls = 0
                         if (index >= 0) {
                             val buffer = encoder.getOutputBuffer(index)
                             val isConfig = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
@@ -700,6 +756,9 @@ class RecordingEngine(
                                 }
                                 try {
                                     writeSample(buffer, info, videoTrack, pts)
+                                    // Primeiro quadro de VÍDEO: a captura de tela começou
+                                    // de fato (o áudio pode escrever antes no modo single-app).
+                                    notifyFirstFrame()
                                 } catch (t: Throwable) {
                                     samplesDropped++
                                     if (samplesDropped <= 5) {
@@ -729,25 +788,19 @@ class RecordingEngine(
     private fun drainAudio() {
         val encoder = audioEncoder ?: return
         val info = MediaCodec.BufferInfo()
-        var emptyPolls = 0
         try {
             outer@
             while (true) {
                 when (val index = encoder.dequeueOutputBuffer(info, DEQUEUE_TIMEOUT_US)) {
                     MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        emptyPolls = 0
                         addTrackLocked { current ->
                             audioTrack = current.addTrack(encoder.outputFormat)
                         }
                     }
                     MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                        if (stopRequested) {
-                            emptyPolls++
-                            if (emptyPolls >= EMPTY_POLLS_TO_EXIT) break@outer
-                        }
+                        if (stopRequested && drainDeadlineExpired()) break@outer
                     }
                     else -> {
-                        emptyPolls = 0
                         if (index >= 0) {
                             val buffer = encoder.getOutputBuffer(index)
                             val isConfig = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
@@ -982,7 +1035,13 @@ class RecordingEngine(
         private const val FEED_JOIN_TIMEOUT_MS = 5_000L
         private const val DRAIN_JOIN_TIMEOUT_MS = 8_000L
         private const val AUDIO_STOP_TIMEOUT_MS = 1_500L
-        private const val EMPTY_POLLS_TO_EXIT = 300
+        /** Tempo máximo de polling sem saída após a parada antes de drenar à força. */
+        private const val DRAIN_STOP_DEADLINE_MS = 8_000L
+
+        /** Detecção do primeiro quadro no caminho MediaRecorder (arquivo temporário). */
+        private const val CAPTURE_START_MIN_BYTES = 4_096L
+        private const val CAPTURE_START_POLL_MS = 150L
+        private const val CAPTURE_START_TIMEOUT_MS = 10_000L
         private const val COPY_BUFFER_BYTES = 256 * 1024
     }
 }
