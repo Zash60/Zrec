@@ -5,16 +5,16 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
-/** Estado global da gravação, exposto para a UI como [StateFlow]. */
+/** Global recording state, exposed to the UI as a [StateFlow]. */
 data class RecordingUiState(
     val isRecording: Boolean = false,
     val startedAtMillis: Long = 0L,
     val error: String? = null,
-    /** Aviso não-fatal (ex.: aparelho bloqueou a captura de áudio interno). */
+    /** Non-fatal warning (e.g. the device blocked internal-audio capture). */
     val warning: String? = null,
-    /** Nome do arquivo salvo por último (ex.: "Zrec_20261113_142355.mp4"). */
+    /** Name of the last saved file (e.g. "Zrec_20261113_142355.mp4"). */
     val savedFileName: String? = null,
-    /** Incrementa sempre que a lista de vídeos deve ser recarregada. */
+    /** Increments whenever the video list must be reloaded. */
     val refreshTick: Int = 0,
 )
 
@@ -28,7 +28,7 @@ object RecordingState {
             startedAtMillis = atMillis,
             error = null,
             savedFileName = null,
-            // warning é definido pela engine antes do started(); preserva
+            // warning is set by the engine before started(); preserve it
         )
     }
 
@@ -45,7 +45,7 @@ object RecordingState {
             isRecording = false,
             startedAtMillis = 0L,
             savedFileName = savedName,
-            // warning (se houver) permanece visível até o usuário fechar
+            // warning (if any) stays visible until the user dismisses it
             refreshTick = it.refreshTick + 1,
         )
     }

@@ -10,12 +10,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
 /**
- * Todas as configurações do Zrec, persistidas em SharedPreferences.
- * Os valores padrão preservam o comportamento original do app (1080p automática,
- * 8 Mbps, 30 fps, 128 kbps estéreo 48 kHz, tela ligada, sem rotação).
+ * All Zrec settings, persisted in SharedPreferences.
+ * Defaults preserve the app's original behavior (automatic 1080p,
+ * 8 Mbps, 30 fps, 128 kbps stereo 48 kHz, screen on, no rotation lock).
  */
 
-/** Resolução máxima da gravação (aplicada ao lado maior do vídeo). */
+/** Maximum recording resolution (applied to the video's longest side). */
 enum class VideoResolution(val maxLongSide: Int?) {
     NATIVE(null),
     P1080(1920),
@@ -23,7 +23,7 @@ enum class VideoResolution(val maxLongSide: Int?) {
     P480(854),
 }
 
-/** Taxa de bits do vídeo H.264 ("qualidade"). */
+/** H.264 video bitrate ("quality"). */
 enum class VideoBitrate(val bps: Int) {
     LOW(4_000_000),
     MEDIUM(8_000_000),
@@ -38,11 +38,12 @@ enum class FrameRate(val fps: Int) {
 }
 
 /**
- * Orientação do vídeo gravado. Automático segue a tela (retrato grava retrato,
- * paisagem grava paisagem). Retrato/Paisagem forçam o formato do ARQUIVO
- * (9:16 ou 16:9). Os pixels NUNCA são girados nem deformados: o espelho do
- * sistema encaixa o conteúdo no eixo com barras pretas (letterbox/pillarbox)
- * quando não cabe — o vídeo fica como a tela, sempre em pé.
+ * Recorded-video orientation. Automatic follows the screen (portrait records
+ * portrait, landscape records landscape). Forced Portrait/Landscape force the
+ * FILE format (9:16 or 16:9). Pixels are NEVER rotated or distorted: the
+ * system mirror fits the content into the axis with black bars
+ * (letterbox/pillarbox) when it does not fit \u2014 the video stays as the
+ * screen is, always upright.
  */
 enum class VideoOrientation {
     AUTO,
@@ -73,12 +74,12 @@ enum class AudioSampleRate(val hz: Int) {
     RATE_44(44_100),
 }
 
-/** Idioma da interface do app. */
+/** App UI language. */
 enum class AppLanguage {
     EN,
     PT_BR;
 
-    /** Locale correspondente. */
+    /** Corresponding locale. */
     fun toLocale(): Locale = when (this) {
         EN -> Locale.ENGLISH
         PT_BR -> Locale("pt", "BR")
@@ -91,22 +92,22 @@ enum class AppLanguage {
 }
 
 data class ZrecSettings(
-    // ------------------------------------------------------------- vídeo
+    // ------------------------------------------------------------- video
     val videoResolution: VideoResolution = VideoResolution.NATIVE,
     val videoBitrate: VideoBitrate = VideoBitrate.MEDIUM,
     val frameRate: FrameRate = FrameRate.F30,
     val orientation: VideoOrientation = VideoOrientation.AUTO,
     val iFrameInterval: IFrameInterval = IFrameInterval.S2,
-    // ------------------------------------------------------------- áudio
-    /** Se desativado, o áudio interno não é capturado (vídeo sai mudo, sem aviso). */
+    // ------------------------------------------------------------- audio
+    /** If disabled, internal audio is not captured (video comes out silent, no warning). */
     val audioInternal: Boolean = true,
     val audioBitrate: AudioBitrate = AudioBitrate.KBPS_128,
     val audioChannels: AudioChannels = AudioChannels.STEREO,
     val audioSampleRate: AudioSampleRate = AudioSampleRate.RATE_48,
-    // ------------------------------------------------------------- geral
-    /** Idioma da interface. Padrão: inglês. */
+    // ------------------------------------------------------------- general
+    /** UI language. Default: English. */
     val language: AppLanguage = AppLanguage.EN,
-    /** Mantém a tela ligada durante a gravação (recomendado: evita o auto-stop do Android 15). */
+    /** Keeps the screen on while recording (recommended: avoids Android 15 auto-stop). */
     val keepScreenOn: Boolean = true,
     val vibrateOnRecordActions: Boolean = true,
 )
@@ -130,13 +131,13 @@ object Settings {
 
     private val _state = MutableStateFlow(ZrecSettings())
 
-    /** Estado atual (sempre disponível após [init]; antes disso, os padrões). */
+    /** Current state (always available after [init]; defaults before that). */
     val state: StateFlow<ZrecSettings> = _state.asStateFlow()
 
     @Volatile
     private var initialized = false
 
-    /** Carrega as preferências (idempotente). Chamar com o applicationContext. */
+    /** Loads the preferences (idempotent). Call with the applicationContext. */
     @Synchronized
     fun init(context: Context) {
         if (initialized) return
@@ -144,28 +145,29 @@ object Settings {
         _state.value = load(context.applicationContext)
     }
 
-    /** Snapshot síncrono para o pipeline de gravação. */
+    /** Synchronous snapshot for the recording pipeline. */
     fun snapshot(): ZrecSettings = _state.value
 
-    /** Aplica a transformação, persiste o resultado e notifica a UI. */
+    /** Applies the transformation, persists the result and notifies the UI. */
     fun update(context: Context, transform: (ZrecSettings) -> ZrecSettings) {
         val next = transform(_state.value)
         _state.value = next
         persist(context.applicationContext, next)
     }
 
-    /** Restaura todos os padrões. */
+    /** Restores all defaults. */
     fun reset(context: Context) = update(context) { ZrecSettings() }
 
     /**
-     * Aplica o idioma aos resources do contexto. Deve ser chamada em TODO onCreate da
-     * Activity: a configuração de recursos NÃO sobrevive à morte do processo, então um
-     * cold start precisa reaplicar o locale (o guard por "último idioma aplicado"
-     * fazia o app abrir no idioma do sistema até o usuário trocar o idioma à força).
+     * Applies the language to the context's resources. Must be called in EVERY
+     * Activity onCreate: the resource configuration does NOT survive process
+     * death, so a cold start must re-apply the locale (the former
+     * "last applied language" guard made the app open in the system language
+     * until the user force-changed it).
      *
-     * [recreate] = true só quando o idioma mudou em runtime (troca na tela de
-     * Configurações ou reset): a Activity precisa ser recriada para recompor as
-     * strings. Em onCreate, false evita loop de recriação.
+     * [recreate] = true only when the language changed at runtime (Settings
+     * change or reset): the Activity must be recreated to recompose strings.
+     * In onCreate, false avoids a recreation loop.
      */
     fun applyLanguage(context: Context, language: AppLanguage, recreate: Boolean) {
         val locale = language.toLocale()
@@ -181,7 +183,7 @@ object Settings {
         }
     }
 
-    // ------------------------------------------------------------------ disco
+    // ------------------------------------------------------------------ disk
 
     private fun load(context: Context): ZrecSettings {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

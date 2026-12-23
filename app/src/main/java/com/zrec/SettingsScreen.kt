@@ -39,8 +39,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.zrec.R
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 
-/** Especificação de um diálogo de múltipla escolha aberto na tela. */
+/** Specification of a multiple-choice dialog open on screen. */
 private data class DialogSpec(
     val title: String,
     val options: List<String>,
@@ -49,8 +51,8 @@ private data class DialogSpec(
 )
 
 /**
- * Tela de configurações do Zrec. As opções são aplicadas na próxima gravação;
- * nada muda em uma gravação em andamento.
+ * Zrec settings screen. Options apply to the next recording;
+ * nothing changes mid-recording.
  */
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
@@ -75,7 +77,7 @@ fun SettingsScreen(onBack: () -> Unit) {
         onPickIndex = { index -> onPick(values[index]) },
     )
 
-    // ------------------------------------------------------------------ rótulos dos enums
+    // ------------------------------------------------------------------ enum labels
 
     fun videoResolutionLabel(r: VideoResolution): String = context.resources.getString(
         when (r) {
@@ -161,10 +163,15 @@ fun SettingsScreen(onBack: () -> Unit) {
                     )
                 },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier.semantics(mergeDescendants = true) {
+                            contentDescription = context.getString(R.string.nav_back)
+                        },
+                    ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = stringResource(R.string.nav_back),
+                            contentDescription = null,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
@@ -172,19 +179,14 @@ fun SettingsScreen(onBack: () -> Unit) {
             )
         },
     ) { innerPadding ->
-        Column(
+        LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
                 .consumeWindowInsets(innerPadding),
+            contentPadding = PaddingValues(top = 4.dp, bottom = 16.dp),
         ) {
-        LazyColumn(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
-            contentPadding = PaddingValues(top = 4.dp, bottom = 8.dp),
-        ) {
-            // ------------------------------------------------------------ VÍDEO
+            // ------------------------------------------------------------ VIDEO
             item { SectionHeader(stringResource(R.string.section_video)) }
             item {
                 val title = stringResource(R.string.resolution_title)
@@ -277,7 +279,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                 )
             }
 
-            // ------------------------------------------------------------ ÁUDIO
+            // ------------------------------------------------------------ AUDIO
             item { SectionHeader(stringResource(R.string.section_audio)) }
             item {
                 SwitchRow(
@@ -294,6 +296,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                     title = title,
                     summary = summary,
                     value = audioBitrateLabel(settings.audioBitrate),
+                    enabled = settings.audioInternal,
                     onClick = {
                         activeDialog = choiceDialog(
                             title = title,
@@ -312,6 +315,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                     title = title,
                     summary = summary,
                     value = audioChannelsLabel(settings.audioChannels),
+                    enabled = settings.audioInternal,
                     onClick = {
                         activeDialog = choiceDialog(
                             title = title,
@@ -330,6 +334,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                     title = title,
                     summary = summary,
                     value = audioSampleRateLabel(settings.audioSampleRate),
+                    enabled = settings.audioInternal,
                     onClick = {
                         activeDialog = choiceDialog(
                             title = title,
@@ -342,7 +347,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                 )
             }
 
-            // ------------------------------------------------------------ GERAL
+            // ------------------------------------------------------------ GENERAL
             item { SectionHeader(stringResource(R.string.section_general)) }
             item {
                 SwitchRow(
@@ -390,21 +395,23 @@ fun SettingsScreen(onBack: () -> Unit) {
                     onClick = { showResetConfirm = true },
                 )
             }
-        }
-        // Nota fixa no rodapé (fora da lista): garante que fique sempre visível,
-        // mesmo quando os textos localizados alongam o conteúdo além da tela.
-        Text(
-            text = stringResource(R.string.changes_note),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 8.dp),
-        )
+            // Note as the last list item (not pinned outside it): before, the fixed
+            // footer stole the final viewport height and cut the last visible
+            // row in half right at the initial scroll position.
+            item {
+                Text(
+                    text = stringResource(R.string.changes_note),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 8.dp),
+                )
+            }
         }
     }
 
-    // ----------------------------------------------------------- diálogos
+    // ----------------------------------------------------------- dialogs
     activeDialog?.let { spec ->
         AlertDialog(
             onDismissRequest = { activeDialog = null },
@@ -455,8 +462,9 @@ fun SettingsScreen(onBack: () -> Unit) {
             confirmButton = {
                 TextButton(onClick = {
                     Settings.reset(context)
-                    // O reset pode ter alterado o idioma (volta ao padrão EN): aplica
-                    // na hora para a UI não divergir do valor persistido.
+                    // The reset may have changed the language (back to the EN
+                    // default): apply it right away so the UI does not diverge
+                    // from the persisted value.
                     Settings.applyLanguage(context, Settings.snapshot().language, recreate = true)
                     showResetConfirm = false
                 }) {
@@ -476,7 +484,7 @@ fun SettingsScreen(onBack: () -> Unit) {
     }
 }
 
-// ------------------------------------------------------------------ linhas
+// ------------------------------------------------------------------ rows
 
 @Composable
 private fun SectionHeader(text: String) {
@@ -496,11 +504,14 @@ private fun ChoiceRow(
     summary: String? = null,
     value: String,
     onClick: () -> Unit,
+    enabled: Boolean = true,
 ) {
+    // Disabled (e.g. audio sub-options with internal audio off):
+    // no click and dimmed, so the row does not look functional.
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 20.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -509,20 +520,23 @@ private fun ChoiceRow(
             Text(
                 text = title,
                 style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurface,
+                color = if (enabled) MaterialTheme.colorScheme.onSurface
+                else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
             )
             if (summary != null) {
                 Text(
                     text = summary,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (enabled) MaterialTheme.colorScheme.onSurfaceVariant
+                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
                 )
             }
         }
         Text(
             text = value,
             style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.primary,
+            color = if (enabled) MaterialTheme.colorScheme.primary
+            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
             fontWeight = FontWeight.SemiBold,
         )
     }

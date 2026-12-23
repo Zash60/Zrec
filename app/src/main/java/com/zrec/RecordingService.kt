@@ -18,8 +18,8 @@ import androidx.core.content.IntentCompat
 import androidx.core.app.NotificationCompat
 
 /**
- * Serviço em primeiro plano (tipo mediaProjection) que mantém a captura ativa
- * com o app em segundo plano e expõe uma notificação com botão "Parar".
+ * Foreground service (mediaProjection type) that keeps the capture alive
+ * while the app is in the background and exposes a notification with a "Stop" button.
  */
 class RecordingService : Service() {
 
@@ -30,7 +30,7 @@ class RecordingService : Service() {
     private var projection: MediaProjection? = null
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
-            // Consentimento revogado pelo usuário: finaliza com segurança.
+            // Consent revoked by the user: finish safely.
             DebugLog.log(applicationContext, "projectionCallback.onStop")
             handleStop()
         }
@@ -53,7 +53,7 @@ class RecordingService : Service() {
             ACTION_START -> handleStart(intent)
             ACTION_STOP -> handleStop()
             else -> {
-                DebugLog.log(applicationContext, "ação nula/desconhecida — stopSelf")
+                DebugLog.log(applicationContext, "null/unknown action — stopSelf")
                 stopSelf()
             }
         }
@@ -61,16 +61,16 @@ class RecordingService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        // Android 15+: prazo do serviço expirou — encerra limpo.
+        // Android 15+: service deadline expired — shut down cleanly.
         DebugLog.log(applicationContext, "service.onTimeout startId=$startId fgsType=$fgsType")
         handleStop()
     }
 
     override fun onDestroy() {
-        // Se a sessão de projeção foi encerrada pelo sistema (ex.: tela bloqueada,
-        // "Parar de compartilhar" na status bar), o Android destrói este FGS sem
-        // finalizar a gravação. Nesse caso, recupera o estado da UI e descarta o
-        // arquivo pendente para não deixar MP4 corrompido invisível no armazenamento.
+        // If the system ended the projection session (e.g. screen locked,
+        // "Stop sharing" in the status bar), Android destroys this FGS without
+        // finishing the recording. In that case, restore the UI state and discard
+        // the pending file so no corrupt MP4 is left invisible in storage.
         DebugLog.log(applicationContext, "service.onDestroy finishNotified=$finishNotified engine=${engine != null}")
         val current = engine
         engine = null
@@ -92,7 +92,7 @@ class RecordingService : Service() {
 
     private fun handleStart(intent: Intent) {
         DebugLog.log(applicationContext, "handleStart enter engine=${engine != null}")
-        if (engine != null) return // já gravando — ignora STARTs duplicados
+        if (engine != null) return // already recording — ignore duplicate STARTs
 
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, android.app.Activity.RESULT_CANCELED)
         val data = IntentCompat.getParcelableExtra(intent, EXTRA_DATA, Intent::class.java)
@@ -105,9 +105,9 @@ class RecordingService : Service() {
 
         val settings = Settings.snapshot()
 
-        // Android 14+: startForeground com o tipo ANTES de obter o MediaProjection.
-        // O timestamp inicial só posiciona o cronômetro da notificação; o valor
-        // definitivo é regravado abaixo, quando a captura realmente começa.
+        // Android 14+: startForeground with the type BEFORE obtaining the
+        // MediaProjection. The initial timestamp only positions the notification
+        // timer; the definitive value is rewritten below, when capture really starts.
         startedAtMillis = System.currentTimeMillis()
         val notification = buildNotification(startedAtMillis, settings)
         try {
@@ -118,7 +118,7 @@ class RecordingService : Service() {
             )
             DebugLog.log(applicationContext, "startForeground ok (id=$NOTIFICATION_ID)")
         } catch (e: Exception) {
-            DebugLog.log(applicationContext, "startForeground falhou: $e")
+            DebugLog.log(applicationContext, "startForeground failed: $e")
             RecordingState.failed(getString(R.string.service_start_failed))
             stopSelf()
             return
@@ -128,7 +128,7 @@ class RecordingService : Service() {
         val newProjection = try {
             projectionManager.getMediaProjection(resultCode, data)
         } catch (e: Exception) {
-            DebugLog.log(applicationContext, "getMediaProjection lançou: $e")
+            DebugLog.log(applicationContext, "getMediaProjection threw: $e")
             null
         }
         if (newProjection == null) {
@@ -137,10 +137,10 @@ class RecordingService : Service() {
             stopSelf()
             return
         }
-        // No modo "Um único app" o getMediaProjection acima só retorna depois que o
-        // usuário escolhe o app no seletor do sistema — esse atraso NÃO deve entrar
-        // no cronômetro. Rebaseia o tempo no início real da captura e republica a
-        // notificação para que o cronômetro dela acompanhe.
+        // In "Single app" mode the getMediaProjection above only returns after
+        // the user picks the app in the system picker — that delay must NOT
+        // enter the timer. Rebase the time to the real capture start and
+        // re-publish the notification so its timer follows.
         startedAtMillis = System.currentTimeMillis()
         getSystemService(NotificationManager::class.java)
             .notify(NOTIFICATION_ID, buildNotification(startedAtMillis, settings))
@@ -172,15 +172,15 @@ class RecordingService : Service() {
             stopSelf()
         }
         newEngine.onFirstFrame = {
-            // Primeiro quadro gravado: a captura começou de verdade. Rebaseia os
-            // cronômetros (no modo "Um único app" eles só passam a contar aqui).
+            // First recorded frame: capture has really started. Rebase the
+            // timers (in "Single app" mode they only start counting here).
             startedAtMillis = System.currentTimeMillis()
             RecordingState.started(startedAtMillis)
             getSystemService(NotificationManager::class.java)
                 .notify(NOTIFICATION_ID, buildNotification(startedAtMillis, settings))
         }
         engine = newEngine
-        // engine.start() trata erros internamente e atualiza o estado via onFinished.
+        // engine.start() handles errors internally and updates state via onFinished.
         val ok = newEngine.start()
         DebugLog.log(applicationContext, "engine.start() retornou ok=$ok")
         if (ok) {
@@ -197,13 +197,13 @@ class RecordingService : Service() {
             stopSelf()
             return
         }
-        // stop() bloqueia (joins com limite + finalização do MP4): fora da main thread.
-        // engine não é nulo até onFinished: assim, se o sistema destruir o FGS no meio,
-        // o caminho de emergência do onDestroy consegue agir.
+        // stop() blocks (bounded joins + MP4 finalization): off the main thread.
+        // engine stays non-null until onFinished: so if the system destroys the
+        // FGS midway, onDestroy's emergency path can still act.
         Thread({ current.stop() }, "zrec-stop").start()
     }
 
-    /** Vibração curta ao iniciar/parar a gravação (se ativada nas Configurações). */
+    /** Short vibration when starting/stopping the recording (if enabled in Settings). */
     private fun vibrate() {
         if (!Settings.snapshot().vibrateOnRecordActions) return
         try {
@@ -215,24 +215,26 @@ class RecordingService : Service() {
                 ),
             )
         } catch (e: Exception) {
-            DebugLog.log(applicationContext, "vibrate falhou: $e")
+            DebugLog.log(applicationContext, "vibrate failed: $e")
         }
     }
 
     /**
-     * Dimensões reais da tela no instante da gravação, já considerando a rotação
-     * atual (paisagem troca largura/altura). currentWindowMetrics de um contexto de
-     * serviço ignora a rotação e sempre devolve o tamanho "natural" — por isso o
-     * VirtualDisplay precisa ser calculado a partir de Display.mode + Display.rotation.
-     * Sem isso, o espelho rotaciona o conteúdo para caber e o vídeo sai deitado.
+     * Real screen dimensions at recording time, already accounting for the
+     * current rotation (landscape swaps width/height). currentWindowMetrics
+     * from a service context ignores rotation and always returns the "natural"
+     * size \u2014 so the VirtualDisplay must be computed from Display.mode +
+     * Display.rotation. Without this, the mirror rotates the content to fit
+     * and the video comes out sideways.
      */
     private fun displayInfo(): Triple<Int, Int, Int> {
         val wm = getSystemService(WINDOW_SERVICE) as android.view.WindowManager
-        // Contexto de serviço não é associado a nenhum display: context.display lançaria
-        // UnsupportedOperationException. defaultDisplay funciona (e reflete a rotação atual).
+        // A service context is not associated with any display: context.display
+        // would throw UnsupportedOperationException. defaultDisplay works (and
+        // reflects the current rotation).
         @Suppress("DEPRECATION")
         val display = wm.defaultDisplay
-        val mode = display.mode // tamanho físico na orientação natural
+        val mode = display.mode // physical size in the natural orientation
         var width = mode.physicalWidth
         var height = mode.physicalHeight
         @Suppress("DEPRECATION")
@@ -242,7 +244,7 @@ class RecordingService : Service() {
             width = height
             height = tmp
         }
-        // Encoders H.264 preferem dimensões pares.
+        // H.264 encoders prefer even dimensions.
         width -= width % 2
         height -= height % 2
         val dpi = resources.configuration.densityDpi
@@ -261,11 +263,11 @@ class RecordingService : Service() {
     }
 
     /**
-     * Detecta o desligamento da tela (SCREEN_OFF). No Android 15+ o sistema pode
-     * encerrar a sessão de MediaProjection ao bloquear a tela ("auto-stop on lock")
-     * sem entregar o callback onStop(), deixando o FGS como um "zumbi" e um arquivo
-     * temporario orfao no cache. Ao detectar o desligamento, finaliza a gravacao
-     * limpo para salvar o MP4 ate aquele ponto.
+     * Detects the screen turning off (SCREEN_OFF). On Android 15+ the system
+     * can end the MediaProjection session when the screen locks ("auto-stop
+     * on lock") without delivering the onStop() callback, leaving the FGS as
+     * a "zombie" and an orphan temp file in cache. On detection, finishes the
+     * recording cleanly to save the MP4 up to that point.
      */
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -286,7 +288,7 @@ class RecordingService : Service() {
             registerReceiver(screenOffReceiver, filter, Context.RECEIVER_EXPORTED)
             DebugLog.log(applicationContext, "screenOffReceiver registrado")
         } catch (e: Exception) {
-            DebugLog.log(applicationContext, "registerScreenOffReceiver falhou: $e")
+            DebugLog.log(applicationContext, "registerScreenOffReceiver failed: $e")
         }
     }
 
@@ -295,12 +297,12 @@ class RecordingService : Service() {
             unregisterReceiver(screenOffReceiver)
             DebugLog.log(applicationContext, "screenOffReceiver desregistrado")
         } catch (e: Exception) {
-            // Pode ja ter sido desregistrado.
-            DebugLog.log(applicationContext, "unregisterScreenOffReceiver falhou: $e")
+            // May already have been unregistered.
+            DebugLog.log(applicationContext, "unregisterScreenOffReceiver failed: $e")
         }
     }
 
-    /** Remove arquivos temporarios de gravacao anteriores que ficaram orfaos (ex.: apos travamento/bloqueio). */
+    /** Removes leftover temp recording files (e.g. after a crash/lock). */
     private fun cleanupOrphanTempFiles() {
         try {
             val files = applicationContext.cacheDir.listFiles() ?: emptyArray()
@@ -315,10 +317,10 @@ class RecordingService : Service() {
                 }
             }
             if (removed > 0) {
-                DebugLog.log(applicationContext, "cleanupOrphanTempFiles: $removed arquivo(s) removido(s)")
+                DebugLog.log(applicationContext, "cleanupOrphanTempFiles: $removed file(s) removed")
             }
         } catch (e: Exception) {
-            DebugLog.log(applicationContext, "cleanupOrphanTempFiles falhou: $e")
+            DebugLog.log(applicationContext, "cleanupOrphanTempFiles failed: $e")
         }
     }
 

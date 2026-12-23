@@ -63,6 +63,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -94,8 +98,8 @@ fun RecorderScreen(
     val view = androidx.compose.ui.platform.LocalView.current
     var deleteTarget by remember { mutableStateOf<RecordingInfo?>(null) }
 
-    // Mantém a tela ligada durante a gravação (se ativado nas Configurações): no
-    // Android 15+, bloquear a tela encerra a captura automaticamente ("auto-stop on lock").
+    // Keep the screen on while recording (if enabled in Settings): on
+    // Android 15+, locking the screen ends the capture automatically ("auto-stop on lock").
     LaunchedEffect(uiState.isRecording, settings.keepScreenOn) {
         view.keepScreenOn = uiState.isRecording && settings.keepScreenOn
     }
@@ -107,7 +111,7 @@ fun RecorderScreen(
         value = withContext(Dispatchers.IO) { Recordings.query(context) }
     }
 
-    // Cronômetro da gravação em andamento.
+    // Elapsed timer of the ongoing recording.
     var elapsedMs by remember(uiState.isRecording) { mutableLongStateOf(0L) }
     LaunchedEffect(uiState.isRecording, uiState.startedAtMillis) {
         if (!uiState.isRecording) {
@@ -140,10 +144,15 @@ fun RecorderScreen(
                     )
                 },
                 actions = {
-                    IconButton(onClick = onOpenSettings) {
+                    IconButton(
+                        onClick = onOpenSettings,
+                        modifier = Modifier.semantics(mergeDescendants = true) {
+                            contentDescription = context.getString(R.string.settings_cd)
+                        },
+                    ) {
                         Icon(
                             imageVector = Icons.Filled.Settings,
-                            contentDescription = stringResource(R.string.settings_cd),
+                            contentDescription = null,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
@@ -151,22 +160,28 @@ fun RecorderScreen(
             )
         },
     ) { innerPadding ->
-        Column(
+        // Single scrollable LazyColumn: with a fixed Column + weight(1f) list, in
+        // landscape (short height) the list was pushed off-screen.
+        LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
                 .consumeWindowInsets(innerPadding),
+            contentPadding = PaddingValues(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // -------------------------------------------------- herói (botão)
+          item {
+            // -------------------------------------------------- hero (button)
             HeroSection(
                 isRecording = uiState.isRecording,
                 elapsedMs = elapsedMs,
                 pulse = pulse,
                 onToggleRecording = onToggleRecording,
             )
+          }
 
-            // ---------------------------------------------- banners de estado
-            uiState.error?.let { error ->
+            // ---------------------------------------------- state banners
+            uiState.error?.let { error -> item {
                 Banner(
                     containerColor = MaterialTheme.colorScheme.error,
                     contentColor = MaterialTheme.colorScheme.onError,
@@ -174,8 +189,9 @@ fun RecorderScreen(
                     text = error,
                     onDismiss = { RecordingState.clearError() },
                 )
+              }
             }
-            uiState.warning?.let { warning ->
+            uiState.warning?.let { warning -> item {
                 Banner(
                     containerColor = Color(0xFF3A2E12),
                     contentColor = Color(0xFFFFE082),
@@ -183,8 +199,9 @@ fun RecorderScreen(
                     text = warning,
                     onDismiss = { RecordingState.clearWarning() },
                 )
+              }
             }
-            uiState.savedFileName?.let { saved ->
+            uiState.savedFileName?.let { saved -> item {
                 Banner(
                     containerColor = Color(0xFF173B2C),
                     contentColor = Color(0xFFB9F6CA),
@@ -192,11 +209,13 @@ fun RecorderScreen(
                     text = context.resources.getString(R.string.saved_banner, saved),
                     onDismiss = { RecordingState.clearSaved() },
                 )
+              }
             }
 
+          item {
             HorizontalDivider(color = MaterialTheme.colorScheme.outline, thickness = 0.6.dp)
 
-            // -------------------------------------------------- lista
+            // -------------------------------------------------- list
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -218,26 +237,28 @@ fun RecorderScreen(
                     fontWeight = FontWeight.Bold,
                 )
                 Spacer(Modifier.weight(1f))
-                IconButton(onClick = { RecordingState.refresh() }) {
+                IconButton(
+                    onClick = { RecordingState.refresh() },
+                    modifier = Modifier.semantics(mergeDescendants = true) {
+                        contentDescription = context.getString(R.string.refresh_cd)
+                    },
+                ) {
                     Icon(
                         imageVector = Icons.Filled.Refresh,
-                        contentDescription = stringResource(R.string.refresh_cd),
+                        contentDescription = null,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
 
-            LazyColumn(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                if (recordings.isEmpty()) {
-                    item { EmptyState() }
-                } else {
-                    items(items = recordings, key = { it.id }) { item ->
+          }
+
+            // -------------------------------------------------- list items
+            if (recordings.isEmpty()) {
+                item { EmptyState() }
+            } else {
+                items(items = recordings, key = { it.id }) { item ->
+                    Box(modifier = Modifier.padding(horizontal = 16.dp)) {
                         RecordingCard(
                             item = item,
                             onOpen = onOpen,
@@ -250,7 +271,7 @@ fun RecorderScreen(
         }
     }
 
-    // ------------------------------------------------- diálogo de exclusão
+    // ------------------------------------------------- delete dialog
     deleteTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { deleteTarget = null },
@@ -317,7 +338,7 @@ private fun HeroSection(
 
         Spacer(Modifier.height(6.dp))
 
-        // Cronômetro
+        // Elapsed timer
         Text(
             text = formatClock(elapsedMs),
             fontSize = 56.sp,
@@ -327,24 +348,38 @@ private fun HeroSection(
 
         Spacer(Modifier.height(14.dp))
 
-        // Botão recorde
+        // Record button. The merged semantics live on the OUTER Box, together
+        // with the clickable: visuals (background/border) go on a child,
+        // otherwise each drawing modifier becomes a separate semantics node
+        // and the label gets detached from the click.
         Box(
             modifier = Modifier
                 .size(132.dp)
+                .clickable(onClick = onToggleRecording)
+                // clearAndSetSemantics merges everything into a single node (label +
+                // click action): with plain semantics, clickable becomes a child
+                // node and the label is separated from the click for
+                // TalkBack/uiautomator. Touch still goes through the clickable
+                // above; the onClick here is for accessibility.
+                .clearAndSetSemantics {
+                    contentDescription = toggleCd
+                    role = Role.Button
+                    onClick { onToggleRecording(); true }
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+          Box(
+            modifier = Modifier
+                .fillMaxSize()
                 .clip(CircleShape)
                 .background(if (isRecording) RecordRed else Color(0xFF1F242E))
                 .border(
                     width = 4.dp,
                     color = RecordRed.copy(alpha = if (isRecording) pulse else 1f),
                     shape = CircleShape,
-                )
-                .semantics {
-                    // Rótulo grande e estável para testes via uiautomator/a11y.
-                    contentDescription = toggleCd
-                }
-                .clickable(onClick = onToggleRecording),
+                ),
             contentAlignment = Alignment.Center,
-        ) {
+          ) {
             if (isRecording) {
                 Box(
                     modifier = Modifier
@@ -360,6 +395,7 @@ private fun HeroSection(
                         .background(RecordRed),
                 )
             }
+          }
         }
 
         Spacer(Modifier.height(10.dp))
@@ -380,6 +416,7 @@ private fun Banner(
     text: String,
     onDismiss: () -> Unit,
 ) {
+    val closeCd = stringResource(R.string.close_cd)
     Surface(
         color = containerColor,
         shape = RoundedCornerShape(14.dp),
@@ -399,8 +436,13 @@ private fun Banner(
                 style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.weight(1f),
             )
-            IconButton(onClick = onDismiss) {
-                Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.close_cd), tint = contentColor)
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.semantics(mergeDescendants = true) {
+                    contentDescription = closeCd
+                },
+            ) {
+                Icon(Icons.Filled.Close, contentDescription = null, tint = contentColor)
             }
         }
     }
@@ -413,6 +455,8 @@ private fun RecordingCard(
     onShare: (RecordingInfo) -> Unit,
     onDeleteRequest: () -> Unit,
 ) {
+    val shareCd = stringResource(R.string.share_cd)
+    val deleteCd = stringResource(R.string.delete_cd)
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         shape = RoundedCornerShape(18.dp),
@@ -459,17 +503,27 @@ private fun RecordingCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            IconButton(onClick = { onShare(item) }) {
+            IconButton(
+                onClick = { onShare(item) },
+                modifier = Modifier.semantics(mergeDescendants = true) {
+                    contentDescription = shareCd
+                },
+            ) {
                 Icon(
                     imageVector = Icons.Filled.Share,
-                    contentDescription = stringResource(R.string.share_cd),
+                    contentDescription = null,
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            IconButton(onClick = onDeleteRequest) {
+            IconButton(
+                onClick = onDeleteRequest,
+                modifier = Modifier.semantics(mergeDescendants = true) {
+                    contentDescription = deleteCd
+                },
+            ) {
                 Icon(
                     imageVector = Icons.Filled.Delete,
-                    contentDescription = stringResource(R.string.delete_cd),
+                    contentDescription = null,
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
@@ -507,7 +561,7 @@ private fun EmptyState() {
     }
 }
 
-// ------------------------------------------------------------------ formatos
+// ------------------------------------------------------------------ formatting
 
 private fun formatClock(ms: Long): String {
     val totalSeconds = ms.coerceAtLeast(0) / 1000

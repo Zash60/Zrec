@@ -9,32 +9,39 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Log de depuração persistente em Download/zrec-debug.log (MediaStore).
- * Legível via: adb shell cat /sdcard/Download/zrec-debug.log
+ * Persistent debug log in Download/zrec-log.txt (MediaStore).
+ * Read it with: adb shell cat /sdcard/Download/zrec-log.txt
+ *
+ * The .txt extension is deliberate: with ".log" the provider renamed the
+ * entry to "zrec-debug.log.txt" (and following numbers), breaking the
+ * documented path. With .txt the DISPLAY_NAME is honored as-is.
  */
 object DebugLog {
     val enabled: Boolean get() = BuildConfig.DEBUG
 
     private val lock = Any()
-    private const val FILE_NAME = "zrec-debug.log"
+    private const val FILE_NAME = "zrec-log.txt"
+    private const val LEGACY_FILE_NAME = "zrec-debug.log"
 
     @Volatile
     private var logUri: Uri? = null
 
-    /** Recria o arquivo de log (apagando anteriores do mesmo nome). No-op em release. Nunca lança. */
+    /** (Re)creates the log file (deleting previous ones with the same name). No-op in release. Never throws. */
     fun init(context: Context) {
         if (!BuildConfig.DEBUG) return
         synchronized(lock) {
             logUri = null
             try {
                 val resolver = context.contentResolver
-                // Remove versões anteriores (o provider costuma salvar como "zrec-debug.log.txt").
-                val selection = "${MediaStore.Downloads.DISPLAY_NAME} LIKE ?"
+                // Remove previous versions, including the legacy ".log" renamed
+                // by the provider ("zrec-debug.log.txt", "... (2).txt", etc.).
+                val nameCol = MediaStore.Downloads.DISPLAY_NAME
+                val selection = "$nameCol LIKE ? OR $nameCol LIKE ?"
                 resolver.query(
                     MediaStore.Downloads.EXTERNAL_CONTENT_URI,
                     arrayOf(MediaStore.Downloads._ID),
                     selection,
-                    arrayOf("$FILE_NAME%"),
+                    arrayOf("$FILE_NAME%", "$LEGACY_FILE_NAME%"),
                     null,
                 )?.use { cursor ->
                     while (cursor.moveToNext()) {
@@ -59,8 +66,8 @@ object DebugLog {
                     resolver.update(uri, done, null, null)
                 }
             } catch (t: Throwable) {
-                // Nunca derruba o app por causa do log de depuração.
-                android.util.Log.w("Zrec", "DebugLog.init falhou", t)
+                // Never crash the app because of the debug log.
+                android.util.Log.w("Zrec", "DebugLog.init failed", t)
                 logUri = null
             }
         }

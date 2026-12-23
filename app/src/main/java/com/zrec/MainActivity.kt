@@ -12,6 +12,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.SystemBarStyle
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.getValue
@@ -21,7 +22,7 @@ import androidx.core.content.ContextCompat
 
 class MainActivity : ComponentActivity() {
 
-    /** Recebe o consentimento de captura de tela e inicia o serviço de gravação. */
+    /** Receives the screen-capture consent and starts the recording service. */
     private val captureLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             DebugLog.log(this, "captureLauncher resultCode=${result.resultCode} data=${result.data != null}")
@@ -37,7 +38,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-    /** Solicita RECORD_AUDIO (exigido pelo Android para áudio interno) e POST_NOTIFICATIONS. */
+    /** Requests RECORD_AUDIO (required by Android for internal audio) and POST_NOTIFICATIONS. */
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
             val audioGranted = grants[Manifest.permission.RECORD_AUDIO] == true ||
@@ -46,8 +47,8 @@ class MainActivity : ComponentActivity() {
             if (audioGranted) {
                 requestCaptureConsent()
             } else {
-                // O Android exige RECORD_AUDIO mesmo que o microfone não seja usado:
-                // é o que autoriza a captura do playback interno.
+                // Android requires RECORD_AUDIO even though the mic is never used:
+                // it is what authorizes internal playback capture.
                 RecordingState.failed(
                     getString(R.string.audio_permission_msg)
                 )
@@ -58,12 +59,17 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         DebugLog.init(this)
         Settings.init(this)
-        // Aplica o idioma salvo antes de compor a UI, para que as strings apareçam
-        // no idioma correto desde o primeiro frame. Sem recreate: em onCreate não há
-        // loop (a configuração vale para a primeira composição).
+        // Apply the saved language before composing the UI so strings appear in
+        // the right language from the first frame. No recreate: inside onCreate
+        // there is no loop (the configuration applies to the first composition).
         Settings.applyLanguage(this, Settings.snapshot().language, recreate = false)
         DebugLog.log(this, "MainActivity.onCreate")
-        enableEdgeToEdge()
+        // Theme is always dark: light system-bar icons. Without this, the
+        // enableEdgeToEdge() default picks dark icons and the clock/battery vanish.
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
         setContent {
             ZrecTheme {
                 var showSettings by rememberSaveable { mutableStateOf(false) }
@@ -82,7 +88,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // ------------------------------------------------------------------ ações
+    // ------------------------------------------------------------------ actions
 
     private fun toggleRecording() {
         val state = RecordingState.state.value

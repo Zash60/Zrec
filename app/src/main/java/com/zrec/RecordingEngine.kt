@@ -13,9 +13,11 @@ import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.media.MediaScannerConnection
 import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.net.Uri
+import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.util.Log
@@ -24,16 +26,18 @@ import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
- * Pipeline de captura de tela + áudio INTERNO em um único MP4:
+ * Screen + INTERNAL audio capture pipeline into a single MP4:
  *
- *   MediaProjection ──► VirtualDisplay ──► MediaCodec(H.264, superfície) ─┐
+ *   MediaProjection ──► VirtualDisplay ──► MediaCodec(H.264, surface) ─┐
  *   MediaProjection ──► AudioPlaybackCaptureConfiguration ──► AudioRecord  ┤
  *                                                                          ▼
  *   AudioRecord ──► MediaCodec(AAC) ──────────────────────────────► MediaMuxer ──► MediaStore
  *
- * O microfone NÃO é utilizado em nenhuma etapa.
+ * The microphone is NOT used at any stage.
  */
 class RecordingEngine(
     private val context: Context,
@@ -44,14 +48,14 @@ class RecordingEngine(
     private val settings: ZrecSettings,
 ) {
 
-    /** (uri do arquivo salvo, mensagem de erro, nome de exibição) — exatamente um dos dois primeiros não nulos. */
+    /** (saved file uri, error message, display name) — exactly one of the first two is non-null. */
     var onFinished: ((Uri?, String?, String?) -> Unit)? = null
 
     /**
-     * Chamado uma vez quando a captura de TELA começa de verdade (primeiro quadro de
-     * vídeo gravado). No modo "Um único app" o getMediaProjection e o AudioRecord
-     * voltam antes de o usuário escolher o app; só o primeiro quadro de vídeo marca o
-     * início real — serve para rebasear os cronômetros da UI e da notificação.
+     * Called once when SCREEN capture truly starts (first recorded video
+     * frame). In "Single app" mode, getMediaProjection and AudioRecord return
+     * before the user picks the app; only the first video frame marks the
+     * real start — used to rebase the UI and notification timers.
      */
     var onFirstFrame: (() -> Unit)? = null
 
@@ -66,7 +70,7 @@ class RecordingEngine(
         try {
             onFirstFrame?.invoke()
         } catch (t: Throwable) {
-            Log.w(TAG, "onFirstFrame lançou exceção", t)
+            Log.w(TAG, "onFirstFrame threw", t)
         }
     }
 
@@ -75,11 +79,11 @@ class RecordingEngine(
     @Volatile
     private var stopRequested = false
 
-    /** Instante (wall clock) em que a parada foi solicitada; 0 = ainda gravando. */
+    /** Wall-clock instant when stop was requested; 0 = still recording. */
     @Volatile
     private var stopRequestedAtMs = 0L
 
-    /** Garante que [finishAndNotify] execute exatamente uma vez. */
+    /** Guarantees [finishAndNotify] runs exactly once. */
     private val finishLock = Any()
 
     @Volatile
@@ -99,7 +103,7 @@ class RecordingEngine(
     private var audioRecord: AudioRecord? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var recorder: MediaRecorder? = null
-    /** true quando o caminho MediaRecorder (vídeo-only) está em uso. */
+    /** true when the MediaRecorder (video-only) path is in use. */
     private var usingMediaRecorder = false
     private var mediaRecorderFailed = false
 
@@ -107,14 +111,14 @@ class RecordingEngine(
     private var audioDrainThread: Thread? = null
     private var audioFeedThread: Thread? = null
 
-    // PTS monotônico por faixa, normalizado a partir do PTS do encoder menos o do 1º frame.
+    // Monotonic per-track PTS, normalized from the encoder PTS minus the 1st frame's PTS.
     private var samplesWrittenVideo = 0
     private var samplesWrittenAudio = 0
     private var samplesDropped = 0
     private var lastVideoPtsUs = -1L
     private var lastAudioPtsUs = -1L
 
-    /** Configuração de áudio efetivamente usada (pode diferir da preferida). */
+    /** Audio configuration actually in use (may differ from the preferred one). */
     private var audioSampleRate = settings.audioSampleRate.hz
     private var audioChannelMask = if (settings.audioChannels == AudioChannels.MONO) {
         AudioFormat.CHANNEL_IN_MONO
@@ -122,16 +126,17 @@ class RecordingEngine(
         AUDIO_CHANNEL_MASK
     }
 
-    /** true quando o encoder AAC + AudioRecord de playback foram criados com sucesso. */
+    /** true when the AAC encoder + playback AudioRecord were created successfully. */
     private var audioCaptured = false
 
     /**
-     * Dimensões base da gravação, conforme Orientação + Resolução nas Configurações:
-     * Automático => as da tela, sem mexer em nada.
-     * Retrato/Paisagem forçados => a resolução exata do preset de Resolução para o eixo
-     * escolhido (ex.: Paisagem + 1080p => 1920x1080). O conteúdo NUNCA gira: o espelho
-     * do sistema encaixa a tela no eixo com barras pretas quando não cabe.
-     * Com Resolução=Automática no eixo forçado, usa as dimensões nativas do eixo.
+     * Base recording dimensions, per Orientation + Resolution in Settings:
+     * Automatic => the screen's, untouched.
+     * Forced Portrait/Landscape => the exact Resolution preset for the chosen
+     * axis (e.g. Landscape + 1080p => 1920x1080). Content NEVER rotates: the
+     * system mirror fits the screen into the axis with black bars when it
+     * does not fit.
+     * With Resolution=Automatic on a forced axis, uses the axis's native size.
      */
     private fun outputAxes(): Pair<Int, Int> {
         val nativePortrait = height >= width
@@ -154,43 +159,43 @@ class RecordingEngine(
         }
     }
 
-    /** Retorna true se a gravação começou com sucesso; false se falhou (estado já atualizado via onFinished). */
+    /** Returns true if recording started successfully; false on failure (state already updated via onFinished). */
     fun start(): Boolean {        DebugLog.log(
             context,
             "engine.start enter ${width}x${height}@${densityDpi}dpi " +
                 "settings res=${settings.videoResolution} bitrate=${settings.videoBitrate.bps} " +
-                "fps=${settings.frameRate.fps} orientação=${settings.orientation} " +
+                "fps=${settings.frameRate.fps} orientation=${settings.orientation} " +
                 "iFrame=${settings.iFrameInterval.seconds}s audio=${settings.audioInternal} " +
                 "aac=${settings.audioBitrate.bps} ${settings.audioChannels} ${settings.audioSampleRate}",
         )
         return try {
             createOutput()
             DebugLog.log(context, "engine.createOutput ok name=$outputName")
-            // Áudio primeiro: o build do AudioRecord de captura de playback é a parte
-            // mais frágil em ROMs Xiaomi. Se o aparelho recusar, sobra vídeo-sem-áudio
-            // com aviso claro na UI (nunca usamos o microfone como fallback).
-            // Se o usuário desativou o áudio interno nas Configurações, pula direto
-            // para o caminho de vídeo (também sem aviso: foi escolha explícita).
+            // Audio first: building the playback-capture AudioRecord is the most
+            // fragile part on Xiaomi ROMs. If the device refuses, we fall back to
+            // video-only with a clear UI warning (never the microphone).
+            // If the user disabled internal audio in Settings, go straight to
+            // the video path (no warning: explicit user choice).
             val audioOk = if (settings.audioInternal) {
                 try {
                     setupAudio()
                     DebugLog.log(context, "engine.setupAudio ok (record state=${audioRecord?.state})")
                     true
                 } catch (t: Throwable) {
-                    DebugLog.log(context, "engine.setupAudio indisponível: $t — seguindo sem áudio interno")
-                    Log.w(TAG, "Áudio interno indisponível; gravando só vídeo", t)
+                    DebugLog.log(context, "engine.setupAudio unavailable: $t — continuing without internal audio")
+                    Log.w(TAG, "Internal audio unavailable; recording video only", t)
                     RecordingState.warn(
                         context.getString(R.string.audio_unavailable_warn)
                     )
                     false
                 }
             } else {
-                DebugLog.log(context, "engine.setupAudio pulado (áudio interno desativado nas Configurações)")
+                DebugLog.log(context, "engine.setupAudio skipped (internal audio disabled in Settings)")
                 false
             }
             audioCaptured = audioOk
             if (audioOk) {
-                // Caminho manual (vídeo + áudio interno): cria o muxer aqui, com o fd no offset 0.
+                // Manual path (video + internal audio): create the muxer here, fd at offset 0.
                 muxer = MediaMuxer(pfd!!.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
                 setupVideo()
                 DebugLog.log(context, "engine.setupVideo ok (caminho manual)")
@@ -199,28 +204,48 @@ class RecordingEngine(
                     audioDrainThread = Thread({ drainAudio() }, "zrec-audio-drain").apply { start() }
                     audioFeedThread = Thread({ feedAudio() }, "zrec-audio-feed").apply { start() }
                 }
-                DebugLog.log(context, "engine threads iniciadas (áudio=$audioOk)")
+                DebugLog.log(context, "engine threads started (audio=$audioOk)")
             } else {
-                startMediaRecorder()
-                DebugLog.log(context, "MediaRecorder iniciado (vídeo sem áudio)")
+                // Video-only via the manual path (MediaCodec+MediaMuxer, no audio
+                // track): the pipeline already proven with audio. MediaRecorder
+                // as primary failed in prepare() ("Unable to initialize media
+                // recorder") with both fd and path — it stays only as a last
+                // resort if the manual encoder setup fails.
+                try {
+                    muxer = MediaMuxer(pfd!!.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                    setupVideo()
+                    DebugLog.log(context, "engine.setupVideo ok (manual video-only)")
+                    videoThread = Thread({ drainVideo() }, "zrec-video-drain").apply { start() }
+                    DebugLog.log(context, "engine threads started (audio=false, manual)")
+                } catch (t: Throwable) {
+                    DebugLog.log(context, "manual video-only failed ($t) — trying MediaRecorder")
+                    try { videoEncoder?.release() } catch (_: Exception) {}
+                    videoEncoder = null
+                    try { virtualDisplay?.release() } catch (_: Exception) {}
+                    virtualDisplay = null
+                    try { muxer?.release() } catch (_: Exception) {}
+                    muxer = null
+                    startMediaRecorder()
+                    DebugLog.log(context, "MediaRecorder started (video without audio)")
+                }
             }
             true
         } catch (t: Throwable) {
-            DebugLog.log(context, "engine.start falhou: $t")
-            Log.e(TAG, "Falha ao iniciar gravação", t)
+            DebugLog.log(context, "engine.start failed: $t")
+            Log.e(TAG, "Failed to start recording", t)
             finishAndNotify(t.message ?: context.getString(R.string.start_failed))
             false
         }
     }
 
     /**
-     * Bloqueante com limites rígidos: finaliza todos os encodes e fecha o arquivo.
-     * Sempre termina chamando [onFinished], mesmo em caso de erro inesperado.
+     * Blocking with hard limits: finishes all encodes and closes the file.
+     * Always ends by calling [onFinished], even on unexpected errors.
      */
     fun stop() {
         DebugLog.log(context, "engine.stop enter usingMediaRecorder=$usingMediaRecorder")
         if (stopRequested) {
-            DebugLog.log(context, "engine.stop já solicitado — retornando")
+            DebugLog.log(context, "engine.stop already requested — returning")
             return
         }
         stopRequested = true
@@ -229,7 +254,7 @@ class RecordingEngine(
             try {
                 stopMediaRecorder()
             } catch (t: Throwable) {
-                DebugLog.log(context, "engine.stop exceção no caminho MediaRecorder: $t")
+                DebugLog.log(context, "engine.stop exception on the MediaRecorder path: $t")
                 Log.e(TAG, "Erro inesperado em stop()", t)
             } finally {
                 finishAndNotify(if (mediaRecorderFailed) context.getString(R.string.no_media_captured) else null)
@@ -237,25 +262,25 @@ class RecordingEngine(
             return
         }
         try {
-            // 1) Libera a VirtualDisplay primeiro: para de produzir frames para o encoder.
+            // 1) Release the VirtualDisplay first: stop feeding frames to the encoder.
             try {
                 virtualDisplay?.release()
             } catch (e: Exception) {
-                Log.w(TAG, "virtualDisplay.release() falhou", e)
+                Log.w(TAG, "virtualDisplay.release() failed", e)
             }
             virtualDisplay = null
-            DebugLog.log(context, "engine.stop: virtualDisplay liberada")
+            DebugLog.log(context, "engine.stop: virtualDisplay released")
 
-            // 2) Para a captura de áudio de forma limitada (MIUI pode travar essa chamada):
-            //    roda em outra thread e espera no máximo 1,5s.
+            // 2) Stop audio capture with a bound (MIUI can hang this call):
+            //    run it on another thread and wait at most 1.5s.
             stopAudioRecordBounded()
-            DebugLog.log(context, "engine.stop: audioRecord parado")
+            DebugLog.log(context, "engine.stop: audioRecord stopped")
 
-            // 3) EOS no encoder de vídeo.
+            // 3) EOS on the video encoder.
             try {
                 videoEncoder?.signalEndOfInputStream()
             } catch (e: Exception) {
-                Log.w(TAG, "signalEndOfInputStream falhou", e)
+                Log.w(TAG, "signalEndOfInputStream failed", e)
             }
             DebugLog.log(context, "engine.stop: EOS sinalizado")
 
@@ -270,7 +295,7 @@ class RecordingEngine(
                 Thread.currentThread().interrupt()
             }
         } catch (t: Throwable) {
-            DebugLog.log(context, "engine.stop exceção: $t")
+            DebugLog.log(context, "engine.stop exception: $t")
             Log.e(TAG, "Erro inesperado em stop()", t)
         } finally {
             finishAndNotify(null)
@@ -278,13 +303,13 @@ class RecordingEngine(
     }
 
     /**
-     * Caminho de emergência usado pelo serviço quando o Android encerra a sessão
-     * de projeção ou destrói o FGS sem finalizar a gravação: descarta o arquivo
-     * pendente para não deixar um MP4 corrompido invisível no MediaStore.
+     * Emergency path used by the service when Android ends the projection
+     * session or destroys the FGS without finishing the recording: discards
+     * the pending file so no corrupt MP4 is left invisible in MediaStore.
      */
     fun forceFinish() {
-        // Libera a VirtualDisplay para parar o fluxo de frames antes de finalizar.
-        // finishAndNotify garante execução única mesmo se stop() estiver em andamento.
+        // Release the VirtualDisplay to stop the frame flow before finishing.
+        // finishAndNotify guarantees single execution even if stop() is running.
         DebugLog.log(context, "engine.forceFinish enter usingMediaRecorder=$usingMediaRecorder")
         stopRequested = true
         stopRequestedAtMs = System.currentTimeMillis()
@@ -293,9 +318,9 @@ class RecordingEngine(
                 stopMediaRecorder()
             } catch (_: Exception) {
             }
-            // Se o MediaRecorder finalizou o MP4 corretamente, salva o que foi capturado.
+            // If MediaRecorder finalized the MP4 correctly, save what was captured.
             if (!mediaRecorderFailed) {
-                DebugLog.log(context, "engine.forceFinish: MediaRecorder finalizou — salvando arquivo")
+                DebugLog.log(context, "engine.forceFinish: MediaRecorder finalized — saving file")
                 finishAndNotify(null)
             } else {
                 finishAndNotify(context.getString(R.string.recording_interrupted))
@@ -316,7 +341,7 @@ class RecordingEngine(
             try {
                 record.stop()
             } catch (e: Exception) {
-                Log.w(TAG, "audioRecord.stop() falhou", e)
+                Log.w(TAG, "audioRecord.stop() failed", e)
             }
         }, "zrec-audio-stop")
         try {
@@ -332,26 +357,27 @@ class RecordingEngine(
     private var tempFile: File? = null
 
     private fun createOutput() {
-        // Grava em arquivo privado do app (POSIX nativo) e só no final copia para o
-        // MediaStore. FUSE/FD do MediaStore corrompe a finalização nesse aparelho.
+        // Write to a private app file (native POSIX) and copy to MediaStore only
+        // at the end. The MediaStore FUSE/FD corrupts finalization on this device.
         val file = File(context.cacheDir, "zrec_${System.currentTimeMillis()}.tmp.mp4")
         tempFile = file
         outputName = "Zrec_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".mp4"
+        // READ_WRITE (not write-only): MediaRecorder seeks back to the start of
+        // the file to close the MP4 (moov) and fails with "Unable to initialize
+        // media recorder" on a write-only fd — MediaMuxer tolerates it, it doesn't.
         pfd = ParcelFileDescriptor.open(
             file,
-            ParcelFileDescriptor.MODE_WRITE_ONLY or ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_TRUNCATE,
+            ParcelFileDescriptor.MODE_READ_WRITE or ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_TRUNCATE,
         )
-        // O MediaMuxer é criado apenas no caminho manual (vídeo+áudio interno),
-        // com o fd no offset 0, antes de qualquer outra escrita.
+        // The MediaMuxer is created only on the manual path (video+internal
+        // audio), with the fd at offset 0, before anything else writes.
     }
 
     /**
-     * Backend MediaRecorder (vídeo apenas, sem áudio interno): caminho à prova de falhas
-     * usado quando o aparelho recusa a captura de playback. Ideal para ROMs travadas.
+     * MediaRecorder backend (video only, no internal audio): last-resort path
+     * used when the manual encoder setup fails.
      */
     private fun startMediaRecorder() {
-        val descriptor = pfd?.fileDescriptor
-            ?: throw IllegalStateException(context.getString(R.string.output_not_open))
         val (encW, encH, codecName) = resolveVideoTarget()
         val videoBitrate = clampBitrate(settings.videoBitrate.bps, codecName)
         DebugLog.log(context, "engine.startMediaRecorder: ${encW}x${encH} bitrate=$videoBitrate")
@@ -364,12 +390,15 @@ class RecordingEngine(
         rec.setVideoFrameRate(settings.frameRate.fps)
         rec.setVideoEncodingBitRate(videoBitrate)
 
-        rec.setOutputFile(descriptor)
+        // By path (not by fd): MediaRecorder opens its own fd; passing the
+        // ParcelFileDescriptor's FileDescriptor made native prepare() fail
+        // with "Unable to initialize media recorder" on this device.
+        rec.setOutputFile(tempFile!!.absolutePath)
         rec.prepare()
         usingMediaRecorder = true
-        // Mesma semântica do caminho manual: a captura só começa quando o primeiro
-        // quadro chega. Sem callback de sample, detecta pelo crescimento do arquivo
-        // temporário (o MediaRecorder só escreve quando há frames).
+        // Same semantics as the manual path: capture starts only when the first
+        // frame arrives. With no sample callback, detect it via the temp file
+        // growth (MediaRecorder only writes when frames arrive).
         startCaptureStartWatchdog()
         virtualDisplay = projection.createVirtualDisplay(
             "ZrecCapture",
@@ -386,8 +415,8 @@ class RecordingEngine(
     }
 
     /**
-     * Observa o arquivo temporário até o primeiro byte ser gravado (primeiro quadro
-     * do MediaRecorder). Tempo limite de segurança: sem detecção, assume o início.
+     * Watches the temp file until the first byte is written (MediaRecorder's
+     * first frame). Safety timeout: with no detection, assume capture started.
      */
     private fun startCaptureStartWatchdog() {
         Thread({
@@ -406,9 +435,9 @@ class RecordingEngine(
     }
 
     private fun stopMediaRecorder() {
-        // Ordem correta: parar o MediaRecorder ANTES de liberar a VirtualDisplay.
-        // Liberar a superfície primeiro pode invalidar o input surface do recorder
-        // e fazer stop() falhar em algumas ROMs (arquivo descartado sem motivo).
+        // Correct order: stop MediaRecorder BEFORE releasing the VirtualDisplay.
+        // Releasing the surface first can invalidate the recorder's input
+        // surface and make stop() fail on some ROMs (file dropped for no reason).
         val rec = recorder
         if (rec != null) {
             try {
@@ -416,7 +445,7 @@ class RecordingEngine(
                 DebugLog.log(context, "MediaRecorder.stop ok")
             } catch (e: Exception) {
                 DebugLog.log(context, "MediaRecorder.stop FALHOU: $e")
-                Log.w(TAG, "MediaRecorder.stop falhou", e)
+                Log.w(TAG, "MediaRecorder.stop failed", e)
                 mediaRecorderFailed = true
             }
             try {
@@ -429,7 +458,7 @@ class RecordingEngine(
         try {
             virtualDisplay?.release()
         } catch (e: Exception) {
-            Log.w(TAG, "virtualDisplay.release() falhou", e)
+            Log.w(TAG, "virtualDisplay.release() failed", e)
         }
         virtualDisplay = null
     }
@@ -469,9 +498,9 @@ class RecordingEngine(
         DebugLog.log(context, "engine.setupVideo: encoder configurado (surface=$encW x $encH)")
         val inputSurface = encoder.createInputSurface()
         DebugLog.log(context, "engine.setupVideo: inputSurface criada")
-        // A VirtualDisplay reflete o eixo escolhido em Configurações; o conteúdo que
-        // não cabe no eixo é encaixado pelo sistema com barras pretas (letterbox),
-        // sem girar e sem deformar a imagem.
+        // The VirtualDisplay reflects the axis chosen in Settings; content that
+        // does not fit the axis is fitted by the system with black bars
+        // (letterbox), never rotated or distorted.
         virtualDisplay = projection.createVirtualDisplay(
             "ZrecCapture",
             encW,
@@ -484,20 +513,20 @@ class RecordingEngine(
         )
         DebugLog.log(context, "engine.setupVideo: virtualDisplay criada (${encW}x${encH})")
         encoder.start()
-        DebugLog.log(context, "engine.setupVideo: encoder iniciado")
+        DebugLog.log(context, "engine.setupVideo: encoder started")
         videoEncoder = encoder
     }
 
     /**
-     * Escolhe o tamanho e o encoder H.264 compatíveis com o aparelho.
-     * Aplica primeiro o limite de resolução das Configurações (lado maior do vídeo)
-     * e depois o limite de tamanho do encoder (ex.: 1088 no goldfish): se nem o
-     * tamanho nativo nem o reduzido cabem, reduz mantendo a proporção.
+     * Picks the size and H.264 encoder compatible with the device.
+     * Applies the Settings resolution cap first (longest video side), then the
+     * encoder size limit (e.g. 1088 on goldfish): if neither the native nor
+     * the capped size fits, shrinks keeping the aspect ratio.
      */
     private fun resolveVideoTarget(): Triple<Int, Int, String?> {
-        // Base: tamanho escolhido na Orientação (tela como está / 9:16 / 16:9),
-        // reduzido pelo preset de resolução escolhido. Encoders H.264 exigem
-        // dimensões pares — arredonda para o PAR MAIS PRÓXIMO.
+        // Base: size chosen by Orientation (screen as-is / 9:16 / 16:9),
+        // reduced by the chosen resolution preset. H.264 encoders require
+        // even dimensions — rounds to the NEAREST EVEN.
         fun Int.toEven(): Int = (this + this % 2).coerceAtLeast(2)
         val (forcedW, forcedH) = outputAxes()
         var baseW = forcedW
@@ -527,7 +556,7 @@ class RecordingEngine(
         if (capabilities.isSizeSupported(baseW, baseH)) {
             return Triple(baseW, baseH, encoder.name)
         }
-        // Reduz mantendo a proporção até o tamanho caber nos limites do encoder.
+        // Shrink keeping the aspect ratio until the size fits the encoder limits.
         val maxW = capabilities.supportedWidths.upper
         val maxH = capabilities.supportedHeights.upper
         var w = baseW
@@ -537,7 +566,7 @@ class RecordingEngine(
             w = (baseW * scale).toInt().toEven()
             h = (baseH * scale).toInt().toEven()
         }
-        // Garante par (encoders H.264 exigem 2x2) e tenta caber nos limites.
+        // Ensure even (H.264 encoders require 2x2) and try to fit the limits.
         while (!capabilities.isSizeSupported(w, h) && w >= 16 && h >= 16) {
             w -= 32
             h -= 32
@@ -549,8 +578,8 @@ class RecordingEngine(
     }
 
     /**
-     * Limita a taxa de bits escolhida às capacidades reais do encoder, para que
-     * "Máxima" em um aparelho com limite inferior não faça configure() lançar.
+     * Clamps the chosen bitrate to the encoder's real capabilities, so that
+     * "Max" on a device with a lower cap does not make configure() throw.
      */
     private fun clampBitrate(requested: Int, codecName: String?): Int {
         if (codecName == null) return requested
@@ -578,16 +607,16 @@ class RecordingEngine(
                     DebugLog.log(context, "setupAudio: OK com [${attempt.label}]")
                     break
                 }
-                DebugLog.log(context, "setupAudio: tentativa [${attempt.label}] state=${candidate.state}")
+                DebugLog.log(context, "setupAudio: attempt [${attempt.label}] state=${candidate.state}")
                 candidate.release()
             } catch (t: Throwable) {
                 lastError = t
-                DebugLog.log(context, "setupAudio: tentativa [${attempt.label}] falhou: $t")
+                DebugLog.log(context, "setupAudio: attempt [${attempt.label}] failed: $t")
             }
         }
         if (record == null || chosen == null) {
             throw IOException(
-                "Áudio interno indisponível neste aparelho (a política de áudio recusou a captura)",
+                "Internal audio unavailable on this device (audio policy refused the capture)",
                 lastError,
             )
         }
@@ -595,7 +624,7 @@ class RecordingEngine(
         audioSampleRate = chosen.sampleRate
         audioChannelMask = chosen.channelMask
 
-        // Encoder configurado com a MESMA taxa/canais da captura obtida.
+        // Encoder configured with the SAME sample rate/channels as the acquired capture.
         val channelCount = if (chosen.channelMask == AudioFormat.CHANNEL_IN_MONO) 1 else 2
         val format = MediaFormat.createAudioFormat(MIME_AUDIO, chosen.sampleRate, channelCount).apply {
             setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
@@ -609,9 +638,9 @@ class RecordingEngine(
     }
 
     /**
-     * Monta as tentativas de captura na ordem: a preferência das Configurações primeiro
-     * e combinações alternativas depois, sempre com o conjunto de usages amplo e, por
-     * fim, subconjuntos reduzidos. Nenhuma combinação usa o microfone.
+     * Builds capture attempts in order: the Settings preference first, then
+     * alternative combinations, always starting from the broad usage set and,
+     * finally, reduced subsets. No combination uses the microphone.
      */
     private fun buildAttempts(): List<Attempt> {
         fun rateLabel(rate: Int) = if (rate == 44_100) "44.1k" else "${rate / 1000}k"
@@ -640,7 +669,7 @@ class RecordingEngine(
                 )
             }
         }
-        // Uso reduzido apenas para a combinação preferida (compatibilidade extra).
+        // Reduced usage only for the preferred combination (extra compatibility).
         attempts += Attempt(preferredRate, preferredMask, listOf(1), "media ${channelLabel(preferredMask)} ${rateLabel(preferredRate)}")
         attempts += Attempt(preferredRate, preferredMask, listOf(1, 2), "media+game ${channelLabel(preferredMask)} ${rateLabel(preferredRate)}")
         attempts += Attempt(preferredRate, otherMask, listOf(1), "media ${channelLabel(otherMask)} ${rateLabel(preferredRate)}")
@@ -682,7 +711,7 @@ class RecordingEngine(
 
     // ------------------------------------------------------------- pump loops
 
-    /** Alimenta o encoder AAC a partir do AudioRecord de captura de playback. */
+    /** Feeds the AAC encoder from the playback-capture AudioRecord. */
     private fun feedAudio() {
         val record = audioRecord ?: return
         val encoder = audioEncoder ?: return
@@ -693,7 +722,7 @@ class RecordingEngine(
             while (!stopRequested) {
                 val read = record.read(buffer, 0, buffer.size)
                 if (read <= 0) {
-                    // read() bloqueado ou erro transitório; ao parar o record, read retorna e o laço sai.
+                    // Blocked read or transient error; stopping the recorder unblocks it and the loop exits.
                     Thread.sleep(POLL_SLEEP_MS)
                     continue
                 }
@@ -708,8 +737,8 @@ class RecordingEngine(
                         queuedFrames += read / bytesPerFrame
                     }
                 }
-                // Se o encoder estiver ocupado, o chunk é descartado e o relógio PCM não avança:
-                // o áudio fica rente ao A/V e sem corrupção de frames parciais.
+                // If the encoder is busy, the chunk is dropped and the PCM clock
+                // does not advance: audio stays in sync with A/V, no partial-frame corruption.
             }
             val index = encoder.dequeueInputBuffer(EOS_INPUT_TIMEOUT_US)
             if (index >= 0) {
@@ -717,11 +746,11 @@ class RecordingEngine(
                 encoder.queueInputBuffer(index, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
             }
         } catch (t: Throwable) {
-            Log.e(TAG, "Falha no laço de alimentação de áudio", t)
+            Log.e(TAG, "Failure in the audio feed loop", t)
         }
     }
 
-    /** true quando o prazo graceful de drenagem pós-stop expirou. */
+    /** true when the graceful post-stop drain deadline has expired. */
     private fun drainDeadlineExpired(): Boolean {
         val started = stopRequestedAtMs
         return started > 0 && System.currentTimeMillis() - started >= DRAIN_STOP_DEADLINE_MS
@@ -751,13 +780,13 @@ class RecordingEngine(
                                 if (DebugLog.enabled && samplesWrittenVideo + samplesDropped < 8) {
                                     DebugLog.log(
                                         context,
-                                        "drainVideo: amostra#$samplesWrittenVideo pts=$pts flags=${info.flags} size=${info.size} track=$videoTrack",
+                                        "drainVideo: sample#$samplesWrittenVideo pts=$pts flags=${info.flags} size=${info.size} track=$videoTrack",
                                     )
                                 }
                                 try {
                                     writeSample(buffer, info, videoTrack, pts)
-                                    // Primeiro quadro de VÍDEO: a captura de tela começou
-                                    // de fato (o áudio pode escrever antes no modo single-app).
+                                    // First VIDEO frame: screen capture has actually
+                                    // started (audio may write earlier in single-app mode).
                                     notifyFirstFrame()
                                 } catch (t: Throwable) {
                                     samplesDropped++
@@ -780,8 +809,8 @@ class RecordingEngine(
                 }
             }
         } catch (t: Throwable) {
-            Log.e(TAG, "Falha no laço de vídeo", t)
-            DebugLog.log(context, "drainVideo exceção fatal: $t")
+            Log.e(TAG, "Failure in the video loop", t)
+            DebugLog.log(context, "drainVideo fatal exception: $t")
         }
     }
 
@@ -811,7 +840,7 @@ class RecordingEngine(
                                 } catch (t: Throwable) {
                                     samplesDropped++
                                     if (samplesDropped <= 3) {
-                                        DebugLog.log(context, "drainAudio: writeSample falhou: $t")
+                                        DebugLog.log(context, "drainAudio: writeSample failed: $t")
                                     }
                                 }
                             }
@@ -826,8 +855,8 @@ class RecordingEngine(
                 }
             }
         } catch (t: Throwable) {
-            Log.e(TAG, "Falha no laço de áudio", t)
-            DebugLog.log(context, "drainAudio exceção fatal: $t")
+            Log.e(TAG, "Failure in the audio loop", t)
+            DebugLog.log(context, "drainAudio fatal exception: $t")
         }
     }
 
@@ -837,16 +866,16 @@ class RecordingEngine(
             block(current)
             val audioReady = !audioCaptured || audioTrack >= 0
             if (!muxerStarted && videoTrack >= 0 && audioReady) {
-                // A matriz de rotação (Configurações → Orientação) é definida antes de
-                // start(); com pixels não girados, o player aplica a matriz ao exibir.
+                // The rotation matrix (Settings → Orientation) is set before
+                // start(); with unrotated pixels, the player applies the matrix when displaying.
                 current.start()
                 muxerStarted = true
-                DebugLog.log(context, "MediaMuxer iniciado videoTrack=$videoTrack audioTrack=$audioTrack áudio=$audioCaptured")
+                DebugLog.log(context, "MediaMuxer started videoTrack=$videoTrack audioTrack=$audioTrack audio=$audioCaptured")
             }
         }
     }
 
-    /** PTS de vídeo: o PTS do encoder (monotônico com Baseline profile) menos o PTS do 1º frame, com clamp. */
+    /** Video PTS: encoder PTS (monotonic with Baseline profile) minus the 1st frame's PTS, clamped. */
     private var videoBasePtsUs = -1L
 
     private fun monotonicVideoPtsUs(rawPtsUs: Long): Long {
@@ -861,7 +890,7 @@ class RecordingEngine(
 
     private var audioBasePtsUs = -1L
 
-    /** PTS de áudio: o PTS do encoder menos o do 1º frame de áudio, com clamp monotônico. */
+    /** Audio PTS: encoder PTS minus the 1st audio frame's PTS, monotonic-clamped. */
     private fun monotonicAudioPtsUs(rawPtsUs: Long): Long {
         if (audioBasePtsUs < 0) audioBasePtsUs = rawPtsUs
         var pts = (rawPtsUs - audioBasePtsUs).coerceAtLeast(0)
@@ -889,7 +918,7 @@ class RecordingEngine(
 
     // ------------------------------------------------------------ teardown
 
-    /** Finaliza ou descarta o arquivo pendente e notifica o chamador. Sempre libera tudo. */
+    /** Finishes or discards the pending file and notifies the caller. Always releases everything. */
     private fun finishAndNotify(error: String?) {
         synchronized(finishLock) {
             if (finishStarted) return
@@ -898,7 +927,7 @@ class RecordingEngine(
 
         var failure = error
         if (failure == null) {
-            // Sem nenhum frame multiplexado, o MP4 sairia vazio/corrompido: descarta.
+            // With no muxed frame, the MP4 would come out empty/corrupt: discard it.
             if (!usingMediaRecorder) {
                 val started = synchronized(muxerLock) { muxerStarted }
                 if (!started) failure = context.getString(R.string.no_media_captured)
@@ -911,7 +940,7 @@ class RecordingEngine(
             "engine.finishAndNotify failure=$failure muxerStarted=${synchronized(muxerLock) { muxerStarted }}",
         )
 
-        // ---------------------------------------------------- etapa 1: finaliza e fecha
+        // ---------------------------------------------------- step 1: finalize and close
         virtualDisplay?.release()
         virtualDisplay = null
         videoEncoder?.let { encoder ->
@@ -935,7 +964,7 @@ class RecordingEngine(
             audioTrack = -1
             DebugLog.log(
                 context,
-                "finishAndNotify: amostras video=$samplesWrittenVideo audio=$samplesWrittenAudio drops=$samplesDropped falha=$failure",
+                "finishAndNotify: samples video=$samplesWrittenVideo audio=$samplesWrittenAudio drops=$samplesDropped failure=$failure",
             )
             if (current != null) {
                 if (failure == null) {
@@ -943,7 +972,7 @@ class RecordingEngine(
                         current.stop()
                         DebugLog.log(context, "MediaMuxer.stop ok")
                     } catch (e: Exception) {
-                        Log.w(TAG, "MediaMuxer.stop falhou", e)
+                        Log.w(TAG, "MediaMuxer.stop failed", e)
                         DebugLog.log(context, "MediaMuxer.stop FALHOU: $e")
                         failure = context.getString(R.string.mp4_finalize_failed)
                     }
@@ -955,7 +984,7 @@ class RecordingEngine(
         try { pfd?.close() } catch (_: Exception) {}
         pfd = null
 
-        // --------------------------------- etapa 2: copia o temporário para o MediaStore
+        // --------------------------------- step 2: copy the temp file to MediaStore
         val nameForCallback = outputName
         val temp = tempFile
         val uriForCallback: Uri?
@@ -971,7 +1000,7 @@ class RecordingEngine(
             uriForCallback = null
         }
 
-        // ----------------------------------------------- etapa 3: limpeza de tudo
+        // ----------------------------------------------- step 3: clean up everything
         temp?.let { try { it.delete() } catch (_: Exception) {} }
         tempFile = null
         outputName = null
@@ -979,7 +1008,7 @@ class RecordingEngine(
         try {
             onFinished?.invoke(uriForCallback, failure, nameForCallback)
         } catch (t: Throwable) {
-            Log.e(TAG, "onFinished lançou exceção", t)
+            Log.e(TAG, "onFinished threw", t)
         }
     }
 
@@ -988,7 +1017,7 @@ class RecordingEngine(
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, name)
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-            // Salvo em Movies/Zrec para aparecer na galeria, sem permissão de armazenamento.
+            // Saved to Movies/Zrec so it shows up in galleries, with no storage permission.
             put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/Zrec")
             put(MediaStore.Video.Media.IS_PENDING, 1)
         }
@@ -1002,16 +1031,41 @@ class RecordingEngine(
             } ?: throw IOException(context.getString(R.string.output_open_failed))
             val done = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
             resolver.update(uri, done, null, null)
+            // Without this, the row keeps DURATION=0: copying into MediaStore via
+            // openOutputStream does not trigger metadata extraction. Scanning
+            // the file (and waiting) makes the scanner fill duration/resolution
+            // before the list reloads. Runs on the stop thread — never main.
+            scanIntoMediaStore(name)
+            // The displayed duration comes from the mvhd header on query
+            // (see Recordings): the MediaStore DURATION column is not always
+            // filled for copy-published files (the scan above helps galleries).
             DebugLog.log(context, "saveToMediaStore ok uri=$uri size=${file.length()}")
             uri
         } catch (e: Exception) {
             Log.w(TAG, "Falha ao salvar no MediaStore", e)
-            DebugLog.log(context, "saveToMediaStore falhou: $e")
+            DebugLog.log(context, "saveToMediaStore failed: $e")
             try {
                 resolver.delete(uri, null, null)
             } catch (_: Exception) {
             }
             null
+        }
+    }
+
+    /** Scans the already-published MP4 so MediaStore extracts duration etc. */
+    private fun scanIntoMediaStore(name: String) {
+        try {
+            val path = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+                "Zrec/$name",
+            ).absolutePath
+            val latch = CountDownLatch(1)
+            MediaScannerConnection.scanFile(context, arrayOf(path), null) { _, _ -> latch.countDown() }
+            if (!latch.await(5, TimeUnit.SECONDS)) {
+                DebugLog.log(context, "scanIntoMediaStore: timeout esperando scan de $name")
+            }
+        } catch (t: Throwable) {
+            DebugLog.log(context, "scanIntoMediaStore failed: $t")
         }
     }
 
@@ -1035,10 +1089,10 @@ class RecordingEngine(
         private const val FEED_JOIN_TIMEOUT_MS = 5_000L
         private const val DRAIN_JOIN_TIMEOUT_MS = 8_000L
         private const val AUDIO_STOP_TIMEOUT_MS = 1_500L
-        /** Tempo máximo de polling sem saída após a parada antes de drenar à força. */
+        /** Max polling time with no output after stop before force-draining. */
         private const val DRAIN_STOP_DEADLINE_MS = 8_000L
 
-        /** Detecção do primeiro quadro no caminho MediaRecorder (arquivo temporário). */
+        /** First-frame detection on the MediaRecorder path (temp file growth). */
         private const val CAPTURE_START_MIN_BYTES = 4_096L
         private const val CAPTURE_START_POLL_MS = 150L
         private const val CAPTURE_START_TIMEOUT_MS = 10_000L
