@@ -60,6 +60,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
@@ -77,9 +78,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 private val RecordRed = Color(0xFFE5484D)
 
@@ -95,6 +93,7 @@ fun RecorderScreen(
     val uiState by RecordingState.state.collectAsStateWithLifecycle()
     val settings by Settings.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val resources = LocalResources.current
     val view = androidx.compose.ui.platform.LocalView.current
     var deleteTarget by remember { mutableStateOf<RecordingInfo?>(null) }
 
@@ -111,11 +110,21 @@ fun RecorderScreen(
         value = withContext(Dispatchers.IO) { Recordings.query(context) }
     }
 
-    // Elapsed timer of the ongoing recording.
+    // Elapsed timer of the ongoing recording. While finishing (MP4 finalization
+    // + copy to MediaStore) it stays frozen at the stop instant.
     var elapsedMs by remember(uiState.isRecording) { mutableLongStateOf(0L) }
-    LaunchedEffect(uiState.isRecording, uiState.startedAtMillis) {
+    LaunchedEffect(
+        uiState.isRecording,
+        uiState.startedAtMillis,
+        uiState.isFinishing,
+        uiState.stoppedAtMillis,
+    ) {
         if (!uiState.isRecording) {
             elapsedMs = 0L
+            return@LaunchedEffect
+        }
+        if (uiState.isFinishing) {
+            elapsedMs = (uiState.stoppedAtMillis - uiState.startedAtMillis).coerceAtLeast(0L)
             return@LaunchedEffect
         }
         while (true) {
@@ -147,7 +156,7 @@ fun RecorderScreen(
                     IconButton(
                         onClick = onOpenSettings,
                         modifier = Modifier.semantics(mergeDescendants = true) {
-                            contentDescription = context.getString(R.string.settings_cd)
+                            contentDescription = resources.getString(R.string.settings_cd)
                         },
                     ) {
                         Icon(
@@ -174,6 +183,7 @@ fun RecorderScreen(
             // -------------------------------------------------- hero (button)
             HeroSection(
                 isRecording = uiState.isRecording,
+                isFinishing = uiState.isFinishing,
                 elapsedMs = elapsedMs,
                 pulse = pulse,
                 onToggleRecording = onToggleRecording,
@@ -206,7 +216,7 @@ fun RecorderScreen(
                     containerColor = Color(0xFF173B2C),
                     contentColor = Color(0xFFB9F6CA),
                     icon = { Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = Color(0xFFB9F6CA)) },
-                    text = context.resources.getString(R.string.saved_banner, saved),
+                    text = resources.getString(R.string.saved_banner, saved),
                     onDismiss = { RecordingState.clearSaved() },
                 )
               }
@@ -240,7 +250,7 @@ fun RecorderScreen(
                 IconButton(
                     onClick = { RecordingState.refresh() },
                     modifier = Modifier.semantics(mergeDescendants = true) {
-                        contentDescription = context.getString(R.string.refresh_cd)
+                        contentDescription = resources.getString(R.string.refresh_cd)
                     },
                 ) {
                     Icon(
@@ -277,7 +287,7 @@ fun RecorderScreen(
             onDismissRequest = { deleteTarget = null },
             containerColor = MaterialTheme.colorScheme.surface,
             title = { Text(stringResource(R.string.delete_dialog_title)) },
-            text = { Text(context.resources.getString(R.string.delete_dialog_body, target.name)) },
+            text = { Text(resources.getString(R.string.delete_dialog_body, target.name)) },
             confirmButton = {
                 TextButton(onClick = {
                     onDelete(target)
@@ -298,6 +308,7 @@ fun RecorderScreen(
 @Composable
 private fun HeroSection(
     isRecording: Boolean,
+    isFinishing: Boolean,
     elapsedMs: Long,
     pulse: Float,
     onToggleRecording: () -> Unit,
@@ -312,16 +323,18 @@ private fun HeroSection(
         // Status
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (isRecording) {
-                Box(
-                    modifier = Modifier
-                        .size(10.dp)
-                        .clip(CircleShape)
-                        .background(RecordRed.copy(alpha = pulse)),
-                )
-                Spacer(Modifier.width(8.dp))
+                if (!isFinishing) {
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(RecordRed.copy(alpha = pulse)),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                }
                 Text(
-                    text = stringResource(R.string.status_recording),
-                    color = RecordRed,
+                    text = stringResource(if (isFinishing) R.string.status_saving else R.string.status_recording),
+                    color = if (isFinishing) MaterialTheme.colorScheme.onSurfaceVariant else RecordRed,
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 3.sp,
@@ -340,7 +353,7 @@ private fun HeroSection(
 
         // Elapsed timer
         Text(
-            text = formatClock(elapsedMs),
+            text = Formatting.clock(elapsedMs),
             fontSize = 56.sp,
             fontWeight = FontWeight.Light,
             color = MaterialTheme.colorScheme.onBackground,
@@ -401,7 +414,13 @@ private fun HeroSection(
         Spacer(Modifier.height(10.dp))
 
         Text(
-            text = if (isRecording) stringResource(R.string.hint_stop) else stringResource(R.string.hint_start),
+            text = if (isFinishing) {
+                stringResource(R.string.hint_saving)
+            } else if (isRecording) {
+                stringResource(R.string.hint_stop)
+            } else {
+                stringResource(R.string.hint_start)
+            },
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -495,9 +514,9 @@ private fun RecordingCard(
                 Spacer(Modifier.height(2.dp))
                 Text(
                     text = listOfNotNull(
-                        if (item.durationMs > 0) formatClock(item.durationMs) else null,
-                        if (item.sizeBytes > 0) formatBytes(item.sizeBytes) else null,
-                        formatDate(item.dateAddedSeconds),
+                        if (item.durationMs > 0) Formatting.clock(item.durationMs) else null,
+                        if (item.sizeBytes > 0) Formatting.bytes(item.sizeBytes) else null,
+                        Formatting.date(item.dateAddedSeconds),
                     ).joinToString(" · "),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -562,24 +581,4 @@ private fun EmptyState() {
 }
 
 // ------------------------------------------------------------------ formatting
-
-private fun formatClock(ms: Long): String {
-    val totalSeconds = ms.coerceAtLeast(0) / 1000
-    val hours = totalSeconds / 3600
-    val minutes = (totalSeconds % 3600) / 60
-    val seconds = totalSeconds % 60
-    return if (hours > 0) {
-        String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
-    } else {
-        String.format(Locale.US, "%02d:%02d", minutes, seconds)
-    }
-}
-
-private fun formatBytes(bytes: Long): String = when {
-    bytes < 1024L * 1024L -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
-    bytes < 1024L * 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
-    else -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
-}
-
-private fun formatDate(epochSeconds: Long): String =
-    SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date(epochSeconds * 1000))
+// Formatting.clock/bytes/date live in Formatting.kt (unit-tested).

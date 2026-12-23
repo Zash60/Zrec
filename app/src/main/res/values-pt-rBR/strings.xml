@@ -100,9 +100,11 @@
     <string name="settings_cd">Configurações</string>
 
     <string name="status_recording">GRAVANDO</string>
+    <string name="status_saving">SALVANDO…</string>
     <string name="status_ready">PRONTO PARA GRAVAR</string>
 
     <string name="hint_stop">Toque para parar</string>
+    <string name="hint_saving">Salvando a gravação…</string>
     <string name="hint_start">Toque para iniciar</string>
 
     <string name="recordings_header">GRAVAÇÕES</string>
@@ -153,6 +155,7 @@
     <string name="no_media_captured">Nenhuma mídia foi capturada</string>
     <string name="mp4_finalize_failed">Falha ao finalizar o MP4</string>
     <string name="gallery_save_failed">Falha ao salvar o vídeo na galeria</string>
-    <string name="output_not_open">Arquivo de saída não está aberto</string>
+    <string name="gallery_save_failed_kept">Não foi possível salvar na galeria — gravação mantida em:\n%1$s</string>
+    <string name="not_enough_space">Armazenamento livre insuficiente para gravar</string>
     <string name="output_open_failed">Não foi possível abrir a saída</string>
 </resources>

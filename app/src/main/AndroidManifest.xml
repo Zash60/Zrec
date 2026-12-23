@@ -1,15 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Obrigatório para a captura de áudio interno (AudioPlaybackCapture). -->
+    <!-- Required for internal audio capture (AudioPlaybackCapture). -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
-    <!-- Vibração curta como confirmação ao iniciar/parar a gravação. -->
+    <!-- Short vibration as start/stop confirmation. -->
     <uses-permission android:name="android.permission.VIBRATE" />
 
-    <!-- Serviço em primeiro plano para manter a gravação ativa em background. -->
+    <!-- Foreground service that keeps the recording alive in the background. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
-    <!-- Notificação persistente com o cronômetro da gravação (Android 13+). -->
+    <!-- Persistent notification with the recording chronometer (Android 13+). -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
@@ -30,7 +30,7 @@
             </intent-filter>
         </activity>
 
-        <!-- Serviço de gravação. Roda em primeiro plano tipando como mediaProjection. -->
+        <!-- Recording service. Runs in the foreground as type mediaProjection. -->
         <service
             android:name=".RecordingService"
             android:exported="false"

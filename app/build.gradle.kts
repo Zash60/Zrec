@@ -17,8 +17,8 @@ android {
         targetSdk {
             version = release(37)
         }
-        versionCode = 2
-        versionName = "1.0.2"
+        versionCode = 3
+        versionName = "1.0.3"
     }
 
     signingConfigs {
@@ -43,6 +43,7 @@ android {
         }
         release {
             isMinifyEnabled = true
+            isShrinkResources = true
             val storePath = findProperty("ZREC_KEYSTORE_PATH") as String?
                 ?: System.getenv("ZREC_KEYSTORE_PATH")
             if (storePath != null) {
@@ -64,6 +65,13 @@ android {
         compose = true
         buildConfig = true
     }
+
+    bundle {
+        language {
+            // Runtime language switch (Settings.applyLanguage) needs all languages in the APK/AAB.
+            enableSplit = false
+        }
+    }
 }
 
 dependencies {
@@ -82,4 +90,6 @@ dependencies {
     implementation("androidx.compose.material:material-icons-core")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
+
+    testImplementation("junit:junit:4.13.2")
 }

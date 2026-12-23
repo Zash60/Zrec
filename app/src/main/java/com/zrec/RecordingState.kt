@@ -9,6 +9,10 @@ import kotlinx.coroutines.flow.update
 data class RecordingUiState(
     val isRecording: Boolean = false,
     val startedAtMillis: Long = 0L,
+    /** true after stop was requested and while the MP4 is being finalized/saved. */
+    val isFinishing: Boolean = false,
+    /** Wall-clock instant of the stop request (freezes the timer while finishing). */
+    val stoppedAtMillis: Long = 0L,
     val error: String? = null,
     /** Non-fatal warning (e.g. the device blocked internal-audio capture). */
     val warning: String? = null,
@@ -26,14 +30,29 @@ object RecordingState {
         it.copy(
             isRecording = true,
             startedAtMillis = atMillis,
+            isFinishing = false,
+            stoppedAtMillis = 0L,
             error = null,
             savedFileName = null,
             // warning is set by the engine before started(); preserve it
         )
     }
 
+    /** Stop requested: the timer freezes and the UI shows the saving state. */
+    fun stopping(atMillis: Long = System.currentTimeMillis()) = _state.update {
+        if (!it.isRecording || it.isFinishing) it
+        else it.copy(isFinishing = true, stoppedAtMillis = atMillis)
+    }
+
     fun failed(message: String) = _state.update {
-        it.copy(isRecording = false, startedAtMillis = 0L, error = message, refreshTick = it.refreshTick + 1)
+        it.copy(
+            isRecording = false,
+            startedAtMillis = 0L,
+            isFinishing = false,
+            stoppedAtMillis = 0L,
+            error = message,
+            refreshTick = it.refreshTick + 1,
+        )
     }
 
     fun warn(message: String) = _state.update { it.copy(warning = message) }
@@ -44,6 +63,8 @@ object RecordingState {
         it.copy(
             isRecording = false,
             startedAtMillis = 0L,
+            isFinishing = false,
+            stoppedAtMillis = 0L,
             savedFileName = savedName,
             // warning (if any) stays visible until the user dismisses it
             refreshTick = it.refreshTick + 1,

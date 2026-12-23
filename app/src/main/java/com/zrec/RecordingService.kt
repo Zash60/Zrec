@@ -3,6 +3,7 @@ package com.zrec
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -11,11 +12,13 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import androidx.core.content.IntentCompat
 import androidx.core.app.NotificationCompat
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Foreground service (mediaProjection type) that keeps the capture alive
@@ -24,14 +27,19 @@ import androidx.core.app.NotificationCompat
 class RecordingService : Service() {
 
     private val handler = Handler(Looper.getMainLooper())
+    @Volatile
     private var engine: RecordingEngine? = null
+    @Volatile
     private var finishNotified = false
     private var startedAtMillis: Long = 0L
+    @Volatile
     private var projection: MediaProjection? = null
+    /** Makes handleStop() idempotent: only one stop thread per recording. */
+    private val stopStarted = AtomicBoolean(false)
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
             // Consent revoked by the user: finish safely.
-            DebugLog.log(applicationContext, "projectionCallback.onStop")
+            DebugLog.log("projectionCallback.onStop")
             handleStop()
         }
     }
@@ -40,7 +48,7 @@ class RecordingService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        DebugLog.log(applicationContext, "service.onCreate")
+        DebugLog.log("service.onCreate")
         Settings.init(applicationContext)
         createChannel()
         registerScreenOffReceiver()
@@ -48,12 +56,12 @@ class RecordingService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        DebugLog.log(applicationContext, "service.onStartCommand action=${intent?.action} startId=$startId")
+        DebugLog.log("service.onStartCommand action=${intent?.action} startId=$startId")
         when (intent?.action) {
             ACTION_START -> handleStart(intent)
             ACTION_STOP -> handleStop()
             else -> {
-                DebugLog.log(applicationContext, "null/unknown action — stopSelf")
+                DebugLog.log("null/unknown action — stopSelf")
                 stopSelf()
             }
         }
@@ -62,7 +70,7 @@ class RecordingService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         // Android 15+: service deadline expired — shut down cleanly.
-        DebugLog.log(applicationContext, "service.onTimeout startId=$startId fgsType=$fgsType")
+        DebugLog.log("service.onTimeout startId=$startId fgsType=$fgsType")
         handleStop()
     }
 
@@ -71,7 +79,7 @@ class RecordingService : Service() {
         // "Stop sharing" in the status bar), Android destroys this FGS without
         // finishing the recording. In that case, restore the UI state and discard
         // the pending file so no corrupt MP4 is left invisible in storage.
-        DebugLog.log(applicationContext, "service.onDestroy finishNotified=$finishNotified engine=${engine != null}")
+        DebugLog.log("service.onDestroy finishNotified=$finishNotified engine=${engine != null}")
         val current = engine
         engine = null
         if (!finishNotified) {
@@ -91,13 +99,15 @@ class RecordingService : Service() {
     }
 
     private fun handleStart(intent: Intent) {
-        DebugLog.log(applicationContext, "handleStart enter engine=${engine != null}")
+        DebugLog.log("handleStart enter engine=${engine != null}")
         if (engine != null) return // already recording — ignore duplicate STARTs
+        stopStarted.set(false)
+        finishNotified = false
 
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, android.app.Activity.RESULT_CANCELED)
         val data = IntentCompat.getParcelableExtra(intent, EXTRA_DATA, Intent::class.java)
         if (resultCode != android.app.Activity.RESULT_OK || data == null) {
-            DebugLog.log(applicationContext, "handleStart abort: resultCode=$resultCode data=${data != null}")
+            DebugLog.log("handleStart abort: resultCode=$resultCode data=${data != null}")
             RecordingState.failed(getString(R.string.capture_denied))
             stopSelf()
             return
@@ -116,9 +126,9 @@ class RecordingService : Service() {
                 notification,
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
             )
-            DebugLog.log(applicationContext, "startForeground ok (id=$NOTIFICATION_ID)")
+            DebugLog.log("startForeground ok (id=$NOTIFICATION_ID)")
         } catch (e: Exception) {
-            DebugLog.log(applicationContext, "startForeground failed: $e")
+            DebugLog.log("startForeground failed: $e")
             RecordingState.failed(getString(R.string.service_start_failed))
             stopSelf()
             return
@@ -128,11 +138,11 @@ class RecordingService : Service() {
         val newProjection = try {
             projectionManager.getMediaProjection(resultCode, data)
         } catch (e: Exception) {
-            DebugLog.log(applicationContext, "getMediaProjection threw: $e")
+            DebugLog.log("getMediaProjection threw: $e")
             null
         }
         if (newProjection == null) {
-            DebugLog.log(applicationContext, "getMediaProjection retornou null")
+            DebugLog.log("getMediaProjection returned null")
             RecordingState.failed(getString(R.string.capture_invalid))
             stopSelf()
             return
@@ -144,14 +154,14 @@ class RecordingService : Service() {
         startedAtMillis = System.currentTimeMillis()
         getSystemService(NotificationManager::class.java)
             .notify(NOTIFICATION_ID, buildNotification(startedAtMillis, settings))
-        DebugLog.log(applicationContext, "projection obtida")
+        DebugLog.log("projection acquired")
         newProjection.registerCallback(projectionCallback, handler)
         projection = newProjection
 
         val (width, height, dpi) = displayInfo()
         val newEngine = RecordingEngine(applicationContext, newProjection, width, height, dpi, settings)
         newEngine.onFinished = { _, error, name ->
-            DebugLog.log(applicationContext, "onFinished error=$error name=$name")
+            DebugLog.log("onFinished error=$error name=$name")
             vibrate()
             try {
                 newProjection.unregisterCallback(projectionCallback)
@@ -182,24 +192,30 @@ class RecordingService : Service() {
         engine = newEngine
         // engine.start() handles errors internally and updates state via onFinished.
         val ok = newEngine.start()
-        DebugLog.log(applicationContext, "engine.start() retornou ok=$ok")
+        DebugLog.log("engine.start() returned ok=$ok")
         if (ok) {
             RecordingState.started(startedAtMillis)
             vibrate()
-            DebugLog.log(applicationContext, "handleStart completo — GRAVANDO")
+            DebugLog.log("handleStart complete — RECORDING")
         }
     }
 
     private fun handleStop() {
-        DebugLog.log(applicationContext, "handleStop engine=${engine != null}")
+        DebugLog.log("handleStop engine=${engine != null} stopStarted=${stopStarted.get()}")
         val current = engine ?: run {
-            DebugLog.log(applicationContext, "handleStop sem engine — stopSelf")
+            DebugLog.log("handleStop without engine — stopSelf")
             stopSelf()
             return
         }
-        // stop() blocks (bounded joins + MP4 finalization): off the main thread.
-        // engine stays non-null until onFinished: so if the system destroys the
-        // FGS midway, onDestroy's emergency path can still act.
+        // stop() blocks (bounded joins + MP4 finalization): off the main thread,
+        // once. Repeated STOPs (notification action, screen-off, projection
+        // revoked) must not spawn a second thread or touch the engine again.
+        if (!stopStarted.compareAndSet(false, true)) {
+            DebugLog.log("handleStop already in progress")
+            return
+        }
+        // Freeze the UI timer and show the saving state while the file is finalized.
+        RecordingState.stopping()
         Thread({ current.stop() }, "zrec-stop").start()
     }
 
@@ -215,7 +231,7 @@ class RecordingService : Service() {
                 ),
             )
         } catch (e: Exception) {
-            DebugLog.log(applicationContext, "vibrate failed: $e")
+            DebugLog.log("vibrate failed: $e")
         }
     }
 
@@ -272,7 +288,7 @@ class RecordingService : Service() {
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val action = intent?.action
-            DebugLog.log(applicationContext, "screenOffReceiver onReceive action=$action")
+            DebugLog.log("screenOffReceiver onReceive action=$action")
             if (Intent.ACTION_SCREEN_OFF == action) {
                 handleStop()
             }
@@ -282,23 +298,28 @@ class RecordingService : Service() {
     private fun registerScreenOffReceiver() {
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
-            addAction(Intent.ACTION_USER_PRESENT)
         }
         try {
-            registerReceiver(screenOffReceiver, filter, Context.RECEIVER_EXPORTED)
-            DebugLog.log(applicationContext, "screenOffReceiver registrado")
+            // System broadcasts are delivered to NOT_EXPORTED receivers; the
+            // flag overload only exists from Android 13 on.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenOffReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(screenOffReceiver, filter)
+            }
+            DebugLog.log("screenOffReceiver registered")
         } catch (e: Exception) {
-            DebugLog.log(applicationContext, "registerScreenOffReceiver failed: $e")
+            DebugLog.log("registerScreenOffReceiver failed: $e")
         }
     }
 
     private fun unregisterScreenOffReceiver() {
         try {
             unregisterReceiver(screenOffReceiver)
-            DebugLog.log(applicationContext, "screenOffReceiver desregistrado")
+            DebugLog.log("screenOffReceiver unregistered")
         } catch (e: Exception) {
             // May already have been unregistered.
-            DebugLog.log(applicationContext, "unregisterScreenOffReceiver failed: $e")
+            DebugLog.log("unregisterScreenOffReceiver failed: $e")
         }
     }
 
@@ -306,36 +327,47 @@ class RecordingService : Service() {
     private fun cleanupOrphanTempFiles() {
         try {
             val files = applicationContext.cacheDir.listFiles() ?: emptyArray()
+            val now = System.currentTimeMillis()
             var removed = 0
             for (file in files) {
+                // Never touch a file that a previous instance's finishing thread
+                // (copy to MediaStore) may still be using.
+                if (now - file.lastModified() < ORPHAN_MIN_AGE_MS) continue
                 if (file.name.startsWith("zrec_") && file.name.endsWith(".tmp.mp4")) {
-                    DebugLog.log(
-                        applicationContext,
-                        "cleanupOrphanTempFiles: removendo ${file.name} (${file.length()} bytes)",
-                    )
+                    DebugLog.log("cleanupOrphanTempFiles: removing ${file.name} (${file.length()} bytes)")
                     if (file.delete()) removed++
                 }
             }
             if (removed > 0) {
-                DebugLog.log(applicationContext, "cleanupOrphanTempFiles: $removed file(s) removed")
+                DebugLog.log("cleanupOrphanTempFiles: $removed file(s) removed")
             }
         } catch (e: Exception) {
-            DebugLog.log(applicationContext, "cleanupOrphanTempFiles failed: $e")
+            DebugLog.log("cleanupOrphanTempFiles failed: $e")
         }
     }
 
     private fun buildNotification(startedAtMillis: Long, settings: ZrecSettings): Notification {
         val stopIntent = Intent(this, RecordingService::class.java).setAction(ACTION_STOP)
-        val stopPendingIntent = android.app.PendingIntent.getService(
+        val stopPendingIntent = PendingIntent.getService(
             this,
             STOP_REQUEST_CODE,
             stopIntent,
-            android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPendingIntent = PendingIntent.getActivity(
+            this,
+            OPEN_REQUEST_CODE,
+            openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_record)
             .setContentTitle(getString(R.string.notification_content_title))
             .setContentText(if (settings.audioInternal) getString(R.string.notification_content_audio) else getString(R.string.notification_content_noaudio))
+            .setContentIntent(openPendingIntent)
             .setOngoing(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setWhen(startedAtMillis)
@@ -354,6 +386,10 @@ class RecordingService : Service() {
         private const val CHANNEL_ID = "zrec_recording"
         private const val NOTIFICATION_ID = 4123
         private const val STOP_REQUEST_CODE = 1001
+        private const val OPEN_REQUEST_CODE = 1002
         private const val VIBRATE_MS = 70L
+
+        /** Orphan temp files younger than this may belong to a finishing copy. */
+        private const val ORPHAN_MIN_AGE_MS = 60_000L
     }
 }

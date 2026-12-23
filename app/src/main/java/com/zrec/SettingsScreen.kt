@@ -33,6 +33,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -58,6 +59,7 @@ private data class DialogSpec(
 @Composable
 fun SettingsScreen(onBack: () -> Unit) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val settings by Settings.state.collectAsStateWithLifecycle()
     var activeDialog by remember { mutableStateOf<DialogSpec?>(null) }
     var showResetConfirm by remember { mutableStateOf(false) }
@@ -79,7 +81,7 @@ fun SettingsScreen(onBack: () -> Unit) {
 
     // ------------------------------------------------------------------ enum labels
 
-    fun videoResolutionLabel(r: VideoResolution): String = context.resources.getString(
+    fun videoResolutionLabel(r: VideoResolution): String = resources.getString(
         when (r) {
             VideoResolution.NATIVE -> R.string.res_native
             VideoResolution.P1080 -> R.string.res_1080p
@@ -88,7 +90,7 @@ fun SettingsScreen(onBack: () -> Unit) {
         }
     )
 
-    fun videoBitrateLabel(b: VideoBitrate): String = context.resources.getString(
+    fun videoBitrateLabel(b: VideoBitrate): String = resources.getString(
         when (b) {
             VideoBitrate.LOW -> R.string.bitrate_low
             VideoBitrate.MEDIUM -> R.string.bitrate_medium
@@ -97,7 +99,7 @@ fun SettingsScreen(onBack: () -> Unit) {
         }
     )
 
-    fun frameRateLabel(f: FrameRate): String = context.resources.getString(
+    fun frameRateLabel(f: FrameRate): String = resources.getString(
         when (f) {
             FrameRate.F24 -> R.string.fps_24
             FrameRate.F30 -> R.string.fps_30
@@ -105,7 +107,7 @@ fun SettingsScreen(onBack: () -> Unit) {
         }
     )
 
-    fun videoOrientationLabel(o: VideoOrientation): String = context.resources.getString(
+    fun videoOrientationLabel(o: VideoOrientation): String = resources.getString(
         when (o) {
             VideoOrientation.AUTO -> R.string.orientation_auto
             VideoOrientation.PORTRAIT -> R.string.orientation_portrait
@@ -113,7 +115,7 @@ fun SettingsScreen(onBack: () -> Unit) {
         }
     )
 
-    fun iframeLabel(i: IFrameInterval): String = context.resources.getString(
+    fun iframeLabel(i: IFrameInterval): String = resources.getString(
         when (i) {
             IFrameInterval.S1 -> R.string.iframe_1s
             IFrameInterval.S2 -> R.string.iframe_2s
@@ -121,7 +123,7 @@ fun SettingsScreen(onBack: () -> Unit) {
         }
     )
 
-    fun audioBitrateLabel(b: AudioBitrate): String = context.resources.getString(
+    fun audioBitrateLabel(b: AudioBitrate): String = resources.getString(
         when (b) {
             AudioBitrate.KBPS_96 -> R.string.audio_bitrate_96
             AudioBitrate.KBPS_128 -> R.string.audio_bitrate_128
@@ -130,21 +132,21 @@ fun SettingsScreen(onBack: () -> Unit) {
         }
     )
 
-    fun audioChannelsLabel(c: AudioChannels): String = context.resources.getString(
+    fun audioChannelsLabel(c: AudioChannels): String = resources.getString(
         when (c) {
             AudioChannels.STEREO -> R.string.audio_channels_stereo
             AudioChannels.MONO -> R.string.audio_channels_mono
         }
     )
 
-    fun audioSampleRateLabel(s: AudioSampleRate): String = context.resources.getString(
+    fun audioSampleRateLabel(s: AudioSampleRate): String = resources.getString(
         when (s) {
             AudioSampleRate.RATE_48 -> R.string.audio_sample_rate_48
             AudioSampleRate.RATE_44 -> R.string.audio_sample_rate_44
         }
     )
 
-    fun languageLabel(l: AppLanguage): String = context.resources.getString(
+    fun languageLabel(l: AppLanguage): String = resources.getString(
         when (l) {
             AppLanguage.EN -> R.string.language_english
             AppLanguage.PT_BR -> R.string.language_portuguese
@@ -166,7 +168,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                     IconButton(
                         onClick = onBack,
                         modifier = Modifier.semantics(mergeDescendants = true) {
-                            contentDescription = context.getString(R.string.nav_back)
+                            contentDescription = resources.getString(R.string.nav_back)
                         },
                     ) {
                         Icon(

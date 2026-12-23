@@ -25,7 +25,7 @@ class MainActivity : ComponentActivity() {
     /** Receives the screen-capture consent and starts the recording service. */
     private val captureLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-            DebugLog.log(this, "captureLauncher resultCode=${result.resultCode} data=${result.data != null}")
+            DebugLog.log("captureLauncher resultCode=${result.resultCode} data=${result.data != null}")
             if (result.resultCode == Activity.RESULT_OK && result.data != null) {
                 val intent = Intent(this, RecordingService::class.java).apply {
                     action = RecordingService.ACTION_START
@@ -41,7 +41,10 @@ class MainActivity : ComponentActivity() {
     /** Requests RECORD_AUDIO (required by Android for internal audio) and POST_NOTIFICATIONS. */
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
-            val audioGranted = grants[Manifest.permission.RECORD_AUDIO] == true ||
+            // RECORD_AUDIO is only needed when internal audio capture is enabled.
+            val audioNeeded = Settings.snapshot().audioInternal
+            val audioGranted = !audioNeeded ||
+                grants[Manifest.permission.RECORD_AUDIO] == true ||
                 ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
                 PackageManager.PERMISSION_GRANTED
             if (audioGranted) {
@@ -63,7 +66,7 @@ class MainActivity : ComponentActivity() {
         // the right language from the first frame. No recreate: inside onCreate
         // there is no loop (the configuration applies to the first composition).
         Settings.applyLanguage(this, Settings.snapshot().language, recreate = false)
-        DebugLog.log(this, "MainActivity.onCreate")
+        DebugLog.log("MainActivity.onCreate")
         // Theme is always dark: light system-bar icons. Without this, the
         // enableEdgeToEdge() default picks dark icons and the clock/battery vanish.
         enableEdgeToEdge(
@@ -92,7 +95,7 @@ class MainActivity : ComponentActivity() {
 
     private fun toggleRecording() {
         val state = RecordingState.state.value
-        DebugLog.log(this, "toggleRecording isRecording=${state.isRecording}")
+        DebugLog.log("toggleRecording isRecording=${state.isRecording}")
         if (state.isRecording) {
             val intent = Intent(this, RecordingService::class.java).apply {
                 action = RecordingService.ACTION_STOP
@@ -100,13 +103,12 @@ class MainActivity : ComponentActivity() {
             startService(intent)
             return
         }
-        val missing = mutableListOf(Manifest.permission.RECORD_AUDIO)
+        val missing = mutableListOf<String>()
+        if (Settings.snapshot().audioInternal) {
+            missing += Manifest.permission.RECORD_AUDIO
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
-                PackageManager.PERMISSION_GRANTED
-            ) {
-                missing += Manifest.permission.POST_NOTIFICATIONS
-            }
+            missing += Manifest.permission.POST_NOTIFICATIONS
         }
         val ungranted = missing.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
@@ -119,7 +121,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestCaptureConsent() {
-        DebugLog.log(this, "requestCaptureConsent")
+        DebugLog.log("requestCaptureConsent")
         val manager = getSystemService(MediaProjectionManager::class.java)
         captureLauncher.launch(manager.createScreenCaptureIntent())
     }

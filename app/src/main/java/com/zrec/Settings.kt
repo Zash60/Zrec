@@ -1,8 +1,10 @@
 package com.zrec
 
+import android.app.LocaleManager
 import android.content.Context
 import android.content.res.Configuration
 import android.os.Build
+import android.os.LocaleList
 import java.util.Locale
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -161,9 +163,11 @@ object Settings {
     /**
      * Applies the language to the context's resources. Must be called in EVERY
      * Activity onCreate: the resource configuration does NOT survive process
-     * death, so a cold start must re-apply the locale (the former
-     * "last applied language" guard made the app open in the system language
-     * until the user force-changed it).
+     * death, so a cold start must re-apply the locale.
+     *
+     * Android 13+: uses the system per-app locale ([LocaleManager]); the system
+     * applies it and recreates the Activity when it changes. It falls back to
+     * the resource override if that API is unavailable.
      *
      * [recreate] = true only when the language changed at runtime (Settings
      * change or reset): the Activity must be recreated to recompose strings.
@@ -171,12 +175,23 @@ object Settings {
      */
     fun applyLanguage(context: Context, language: AppLanguage, recreate: Boolean) {
         val locale = language.toLocale()
-        val config = Configuration(context.resources.configuration)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            config.setLocale(locale)
-        } else {
-            config.locale = locale
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            try {
+                val manager = context.getSystemService(LocaleManager::class.java)
+                if (manager != null) {
+                    val current = manager.applicationLocales
+                    if (current.isEmpty || current[0] != locale) {
+                        manager.applicationLocales = LocaleList(locale)
+                    }
+                    return
+                }
+            } catch (t: Throwable) {
+                DebugLog.log("applyLanguage: LocaleManager unavailable, using resources: $t")
+            }
         }
+        val config = Configuration(context.resources.configuration)
+        config.setLocale(locale)
+        @Suppress("DEPRECATION")
         context.resources.updateConfiguration(config, context.resources.displayMetrics)
         if (recreate && context is android.app.Activity) {
             context.recreate()
@@ -189,16 +204,16 @@ object Settings {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         return runCatching {
             ZrecSettings(
-                videoResolution = prefs.enum(KEY_RESOLUTION, VideoResolution.NATIVE),
-                videoBitrate = prefs.enum(KEY_VIDEO_BITRATE, VideoBitrate.MEDIUM),
-                frameRate = prefs.enum(KEY_FRAME_RATE, FrameRate.F30),
-                orientation = prefs.enum(KEY_ORIENTATION, VideoOrientation.AUTO),
-                iFrameInterval = prefs.enum(KEY_IFRAME, IFrameInterval.S2),
+                videoResolution = prefs.enumPref(KEY_RESOLUTION, VideoResolution.NATIVE),
+                videoBitrate = prefs.enumPref(KEY_VIDEO_BITRATE, VideoBitrate.MEDIUM),
+                frameRate = prefs.enumPref(KEY_FRAME_RATE, FrameRate.F30),
+                orientation = prefs.enumPref(KEY_ORIENTATION, VideoOrientation.AUTO),
+                iFrameInterval = prefs.enumPref(KEY_IFRAME, IFrameInterval.S2),
                 audioInternal = prefs.getBoolean(KEY_AUDIO_INTERNAL, true),
-                audioBitrate = prefs.enum(KEY_AUDIO_BITRATE, AudioBitrate.KBPS_128),
-                audioChannels = prefs.enum(KEY_AUDIO_CHANNELS, AudioChannels.STEREO),
-                audioSampleRate = prefs.enum(KEY_AUDIO_SAMPLE_RATE, AudioSampleRate.RATE_48),
-                language = prefs.enum(KEY_LANGUAGE, AppLanguage.EN),
+                audioBitrate = prefs.enumPref(KEY_AUDIO_BITRATE, AudioBitrate.KBPS_128),
+                audioChannels = prefs.enumPref(KEY_AUDIO_CHANNELS, AudioChannels.STEREO),
+                audioSampleRate = prefs.enumPref(KEY_AUDIO_SAMPLE_RATE, AudioSampleRate.RATE_48),
+                language = prefs.enumPref(KEY_LANGUAGE, AppLanguage.EN),
                 keepScreenOn = prefs.getBoolean(KEY_KEEP_SCREEN_ON, true),
                 vibrateOnRecordActions = prefs.getBoolean(KEY_VIBRATE, true),
             )
@@ -223,8 +238,12 @@ object Settings {
         }
     }
 
-    private inline fun <reified T : Enum<T>> android.content.SharedPreferences.enum(key: String, default: T): T {
-        val raw = getString(key, null) ?: return default
+    /** Parses an enum stored by [name]; unknown/null values fall back to [default]. */
+    internal inline fun <reified T : Enum<T>> enumOrDefault(raw: String?, default: T): T {
+        if (raw == null) return default
         return enumValues<T>().firstOrNull { it.name == raw } ?: default
     }
+
+    private inline fun <reified T : Enum<T>> android.content.SharedPreferences.enumPref(key: String, default: T): T =
+        enumOrDefault(getString(key, null), default)
 }
